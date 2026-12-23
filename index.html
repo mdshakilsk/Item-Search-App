@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="আইটেম সার্চ" />
+  <title>আইটেম সার্চ</title>
+  <style>
+    :root {
+      --bg-top: #07192f;
+      --bg-mid: #0c2642;
+      --bg-bot: #10323c;
+      --card-bg: rgba(20, 42, 68, 0.78);
+      --gold: #eab93c;
+      --gold-border: rgba(234, 185, 60, 0.55);
+      --pill-bg: rgba(255, 255, 255, 0.08);
+      --pill-border: rgba(255, 255, 255, 0.18);
+      --text-main: #f4f7fa;
+      --text-muted: #9eb3c8;
+      --btn-grid-bg: rgba(255, 255, 255, 0.06);
+      --btn-grid-border: rgba(255, 255, 255, 0.22);
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; margin: 0; padding: 0; }
+    html, body {
+      min-height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Bengali", "Hind Siliguri", Roboto, sans-serif;
+      background: linear-gradient(160deg, var(--bg-top) 0%, var(--bg-mid) 52%, var(--bg-bot) 100%);
+      color: var(--text-main);
+    }
+    .app-shell { max-width: 480px; margin: 0 auto; min-height: 100vh; padding: 14px 16px 32px; }
+    .top-bar { display: flex; align-items: center; justify-content: space-between; padding: 6px 0 14px; }
+    .icon-btn {
+      width: 40px; height: 40px; border-radius: 50%;
+      border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08);
+      color: #fff; font-size: 20px; cursor: pointer;
+    }
+    .top-title { font-size: 20px; font-weight: 700; }
+    .top-actions { display: flex; gap: 8px; }
+    .sub-bar { display: flex; justify-content: flex-end; margin-bottom: 18px; }
+    .data-pill {
+      padding: 9px 16px; border-radius: 999px; background: var(--pill-bg);
+      border: 1px solid var(--pill-border); color: #f1f5f9; font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+    .search-card {
+      background: var(--card-bg); border: 1.5px solid var(--gold-border);
+      border-radius: 24px; padding: 22px 18px 20px;
+    }
+    .field-label { display: block; font-size: 15px; font-weight: 700; margin-bottom: 10px; }
+    .item-input {
+      width: 100%; height: 54px; border-radius: 14px; border: 2px solid transparent;
+      background: #f8fafc; color: #0f172a; font-size: 17px; font-weight: 600;
+      padding: 0 16px; margin-bottom: 20px; outline: none;
+    }
+    .machine-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 20px; }
+    .machine-btn {
+      height: 44px; border-radius: 12px; border: 1.2px solid var(--btn-grid-border);
+      background: var(--btn-grid-bg); color: #dce7f3; font-size: 13px; font-weight: 700; cursor: pointer;
+    }
+    .machine-btn.active { background: var(--gold); border-color: var(--gold); color: #0b1a2d; }
+    .search-btn {
+      width: 100%; height: 56px; border: none; border-radius: 16px;
+      background: linear-gradient(180deg, #f0c243 0%, #dfb02e 100%);
+      color: #0e1e30; font-size: 18px; font-weight: 800; cursor: pointer;
+    }
+    .status-line { margin-top: 12px; text-align: center; font-size: 12px; color: var(--text-muted); }
+    .results-section { margin-top: 18px; display: flex; flex-direction: column; gap: 12px; }
+    .result-card { background: rgba(17,37,60,0.88); border: 1px solid rgba(234,185,60,0.35); border-radius: 18px; padding: 16px; }
+    .result-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .result-code { font-size: 18px; font-weight: 800; color: var(--gold); }
+    .machine-badge { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: rgba(234,185,60,0.16); color: var(--gold); }
+    .result-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+    .kv { background: rgba(255,255,255,0.05); border-radius: 10px; padding: 8px 10px; }
+    .kv .k { color: var(--text-muted); font-size: 11px; }
+    .kv .v { font-weight: 600; font-size: 13px; }
+    .mini-btn { width: 100%; height: 38px; border-radius: 10px; border: 1px solid rgba(234,185,60,0.55); background: rgba(234,185,60,0.18); color: var(--gold); font-weight: 700; cursor: pointer; }
+    .empty-box { text-align: center; padding: 20px; border-radius: 18px; background: rgba(255,255,255,0.05); color: var(--text-muted); }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(3,10,20,0.78); display: none; align-items: flex-end; justify-content: center; z-index: 100; }
+    .modal-backdrop.open { display: flex; }
+    .modal-sheet { width: 100%; max-width: 480px; max-height: 88vh; overflow-y: auto; background: #0d233a; border-top: 1.5px solid var(--gold-border); border-radius: 24px 24px 0 0; padding: 20px 18px 28px; }
+    .modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    .modal-title { font-size: 18px; font-weight: 800; color: var(--gold); }
+    .dc-section { background: rgba(255,255,255,0.05); border-radius: 14px; padding: 14px; margin-bottom: 14px; }
+    .dc-section h3 { font-size: 14px; margin-bottom: 10px; }
+    .dc-input { width: 100%; border-radius: 10px; border: 1px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.09); color: #fff; padding: 10px 12px; font-size: 14px; margin-bottom: 8px; }
+    .file-label { display: block; text-align: center; padding: 11px; border-radius: 12px; border: 1.5px dashed var(--gold-border); color: var(--gold); font-weight: 700; cursor: pointer; margin-bottom: 8px; }
+    .btn-row { display: flex; gap: 8px; }
+    .solid-btn { flex: 1; height: 42px; border: none; border-radius: 12px; background: var(--gold); color: #0b1a2d; font-weight: 800; cursor: pointer; }
+    .danger-btn { flex: 1; height: 42px; border: 1px solid rgba(248,113,113,0.5); border-radius: 12px; background: rgba(248,113,113,0.14); color: #fecaca; font-weight: 700; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <div class="top-bar">
+      <button class="icon-btn" id="resetBtn">×</button>
+      <div class="top-title">আইটেম সার্চ</div>
+      <div class="top-actions">
+        <button class="icon-btn" id="moreBtn">⋯</button>
+        <button class="icon-btn" id="exportBtn">↓</button>
+      </div>
+    </div>
+    <div class="sub-bar">
+      <button class="data-pill" id="openDataCenterBtn">+ ডেটা সেন্টার</button>
+    </div>
+    <div class="search-card">
+      <label class="field-label" for="itemInput">আইটেম নম্বর</label>
+      <input type="text" id="itemInput" class="item-input" placeholder="যেমন 31A34-025" autocomplete="off" />
+      <div class="field-label">মেশিন নম্বর (71–90호기)</div>
+      <div class="machine-grid" id="machineGrid"></div>
+      <button class="search-btn" id="searchBtn">সার্চ করুন</button>
+      <div class="status-line" id="statusLine">লোড হচ্ছে...</div>
+    </div>
+    <div class="results-section" id="resultsSection"></div>
+  </div>
+
+  <div class="modal-backdrop" id="dataModal">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div class="modal-title">ডেটা সেন্টার</div>
+        <button class="icon-btn" id="closeModalBtn">×</button>
+      </div>
+      <div class="dc-section">
+        <h3>JSON ফাইল ইমপোর্ট করুন</h3>
+        <label class="file-label" for="jsonFileInput">ফাইল সিলেক্ট করুন (.json)</label>
+        <input type="file" id="jsonFileInput" accept=".json,application/json" style="display:none" multiple />
+      </div>
+      <div class="dc-section">
+        <h3>নতুন আইটেম যোগ করুন</h3>
+        <input class="dc-input" id="newItemNo" placeholder="আইটেম নম্বর (যেমন 31A34-025)" />
+        <input class="dc-input" id="newMachineNo" placeholder="মেশিন নম্বর (যেমন 71)" />
+        <input class="dc-input" id="newItemName" placeholder="আইটেমের নাম / নোট" />
+        <input class="dc-input" id="newRubberAmt" placeholder="রাবার পরিমাণ / স্ট্যান্ডার্ড" />
+        <button class="solid-btn" style="width:100%" id="addItemBtn">সেভ করুন</button>
+      </div>
+      <div class="dc-section">
+        <div class="btn-row">
+          <button class="solid-btn" id="modalExportBtn">ব্যাকআপ ডাউনলোড</button>
+          <button class="danger-btn" id="clearAllBtn">সব ডেটা মুছুন</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "aaittem_saarc_mobile_data_v1";
+    const MACHINES = Array.from({ length: 20 }, (_, i) => String(71 + i));
+    const DEFAULT_ITEMS = [{ itemNo: "31A34-025", machine: "71", name: "ডেমো আইটেম", rubber: "—", note: "" }];
+    let state = { selectedMachine: "", items: loadItems() };
+
+    function loadItems() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+        return Array.isArray(parsed) && parsed.length ? parsed : [...DEFAULT_ITEMS];
+      } catch { return [...DEFAULT_ITEMS]; }
+    }
+    function saveItems() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.items));
+      updateStatus();
+    }
+    function normalizeRecord(obj) {
+      if (!obj || typeof obj !== "object") return null;
+      const itemNo = String(obj.itemNo ?? obj.item_no ?? obj.itemNumber ?? obj.code ?? obj.id ?? "").trim();
+      const machine = String(obj.machine ?? obj.machineNo ?? obj.machine_no ?? "").replace(/[^\d]/g, "");
+      const name = String(obj.name ?? obj.itemName ?? obj.title ?? obj.note ?? "—").trim();
+      const rubber = String(obj.rubber ?? obj.rubberAmount ?? obj.standard ?? "—").trim();
+      const note = String(obj.note ?? obj.notes ?? "").trim();
+      if (!itemNo && !machine) return null;
+      return { itemNo: itemNo || "N/A", machine, name, rubber, note };
+    }
+    function renderMachines() {
+      const grid = document.getElementById("machineGrid");
+      grid.innerHTML = "";
+      MACHINES.forEach((m) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "machine-btn" + (state.selectedMachine === m ? " active" : "");
+        btn.textContent = m + "호기";
+        btn.onclick = () => { state.selectedMachine = state.selectedMachine === m ? "" : m; renderMachines(); };
+        grid.appendChild(btn);
+      });
+    }
+    function updateStatus() {
+      document.getElementById("statusLine").textContent = "মোট সংরক্ষিত ডেটা: " + state.items.length + "টি আইটেম";
+    }
+    function escapeHtml(s) {
+      return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    }
+    function performSearch() {
+      const q = document.getElementById("itemInput").value.trim().toLowerCase();
+      const m = state.selectedMachine;
+      const el = document.getElementById("resultsSection");
+      const matches = state.items.filter((it) => {
+        const okQ = !q || (it.itemNo || "").toLowerCase().includes(q) || (it.name || "").toLowerCase().includes(q);
+        const okM = !m || String(it.machine || "").includes(m);
+        return okQ && okM;
+      }).slice(0, 50);
+      if (!matches.length) {
+        el.innerHTML = '<div class="empty-box">কোনো আইটেম পাওয়া যায়নি।</div>';
+        return;
+      }
+      el.innerHTML = matches.map((it) => `
+        <div class="result-card">
+          <div class="result-head">
+            <div class="result-code">${escapeHtml(it.itemNo)}</div>
+            <div class="machine-badge">${escapeHtml((it.machine || "?") + "호기")}</div>
+          </div>
+          <div class="result-grid">
+            <div class="kv"><div class="k">নাম</div><div class="v">${escapeHtml(it.name || "—")}</div></div>
+            <div class="kv"><div class="k">রাবার / স্ট্যান্ডার্ড</div><div class="v">${escapeHtml(it.rubber || "—")}</div></div>
+          </div>
+          <button class="mini-btn" onclick="window.print()">প্রিন্ট ভিউ</button>
+        </div>
+      `).join("");
+    }
+    function exportJson() {
+      const blob = new Blob([JSON.stringify(state.items, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = "aaittem-saarc-backup.json"; a.click();
+      URL.revokeObjectURL(url);
+    }
+    document.getElementById("searchBtn").onclick = performSearch;
+    document.getElementById("resetBtn").onclick = () => {
+      document.getElementById("itemInput").value = "";
+      state.selectedMachine = ""; renderMachines();
+      document.getElementById("resultsSection").innerHTML = "";
+    };
+    const modal = document.getElementById("dataModal");
+    document.getElementById("openDataCenterBtn").onclick = () => modal.classList.add("open");
+    document.getElementById("moreBtn").onclick = () => modal.classList.add("open");
+    document.getElementById("closeModalBtn").onclick = () => modal.classList.remove("open");
+    document.getElementById("exportBtn").onclick = exportJson;
+    document.getElementById("modalExportBtn").onclick = exportJson;
+    document.getElementById("addItemBtn").onclick = () => {
+      const itemNo = document.getElementById("newItemNo").value.trim();
+      if (!itemNo) return alert("আইটেম নম্বর লিখুন।");
+      state.items.unshift({
+        itemNo,
+        machine: document.getElementById("newMachineNo").value.replace(/[^\d]/g, ""),
+        name: document.getElementById("newItemName").value.trim() || "নতুন আইটেম",
+        rubber: document.getElementById("newRubberAmt").value.trim() || "—",
+        note: ""
+      });
+      saveItems();
+      alert("সেভ হয়েছে!");
+      performSearch();
+    };
+    document.getElementById("jsonFileInput").onchange = async (e) => {
+      let added = 0;
+      for (const file of Array.from(e.target.files || [])) {
+        const parsed = JSON.parse(await file.text());
+        const list = Array.isArray(parsed) ? parsed : (parsed.items || parsed.data || Object.values(parsed));
+        if (Array.isArray(list)) {
+          const norm = list.map(normalizeRecord).filter(Boolean);
+          state.items = [...norm, ...state.items.filter(x => x.name !== "ডেমো আইটেম")];
+          added += norm.length;
+        }
+      }
+      saveItems();
+      e.target.value = "";
+      alert(added + "টি রেকর্ড ইমপোর্ট হয়েছে!");
+      modal.classList.remove("open");
+    };
+    document.getElementById("clearAllBtn").onclick = () => {
+      if (confirm("সব ডেটা মুছবেন?")) { state.items = []; saveItems(); }
+    };
+    renderMachines(); updateStatus();
+  </script>
+</body>
+</html>
