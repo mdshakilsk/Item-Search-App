@@ -71,7 +71,7 @@
       <label>মেশিন নম্বর (71–90호기)</label>
       <div class="grid" id="machines"></div>
       <button type="button" class="main-btn" id="doSearch">সার্চ করুন</button>
-      <div class="msg" id="msg">রেডি — মোট আইটেম লোড হচ্ছে...</div>
+      <div class="msg" id="msg">মোট সংরক্ষিত আইটেম: 0টি</div>
     </div>
 
     <div class="panel" id="dcPanel">
@@ -109,6 +109,10 @@
 
       function save() {
         try { localStorage.setItem(KEY, JSON.stringify(items)); } catch (e) {}
+        updateStatus();
+      }
+
+      function updateStatus() {
         document.getElementById("msg").textContent = "মোট সংরক্ষিত আইটেম: " + items.length + "টি";
       }
 
@@ -207,11 +211,6 @@
       save();
       search();
     })();
-  </script>
-</body>
-</html>
-    };
-    renderMachines(); updateStatus();
   </script>
 </body>
 </html>
