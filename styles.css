@@ -1226,6 +1226,8 @@ details.fold[open] > summary .chev { transform: rotate(180deg); }
   }
   .no-print,
   .no-print *,
+  .rf-btn,
+  .rf-btn *,
   .a4-toolbar-wrap,
   .a4-toolbar,
   #zoom-root,
@@ -1300,6 +1302,7 @@ details.fold[open] > summary .chev { transform: rotate(180deg); }
 .dc-tabs { grid-template-columns: 1fr 1fr 1fr; }
 .std-open-wrap { gap: 2px; }
 .chk-open-btn { background: var(--ink-2, #1c3a5e); }
+.std-open-label-chk { margin-top: 8px; }
 .chk-zoom-bar { display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; }
 .chk-zbtn {
   min-width: 36px; min-height: 36px; padding: 0 8px; border-radius: 10px;
@@ -2457,4 +2460,96 @@ html.intro-reveal #app { opacity: 1; transform: scale(1); transition: opacity .5
   .auth-card { padding: 16px 13px 14px; border-radius: 20px; }
   .auth-card-title { font-size: 19px; }
   .owner-pin-row .auth-input { flex-basis: 100px; }
+}
+
+/* ── #11967 / #11980 / #11992 — icon-only 🔄 Refresh (every page, no-print) ──
+   36×36 circle holding only the thin circular arrow SVG (zero visible text;
+   aria-label + title carry the translated "refresh" name). Spins smoothly
+   while the Firebase pull is in flight. */
+.rf-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: 0 0 auto; width: 36px; height: 36px; min-width: 36px; min-height: 36px;
+  padding: 0; border-radius: 50%;
+  border: 1px solid var(--border, rgba(0, 0, 0, .16));
+  background: var(--surface, #fff); color: var(--ink, #123);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .10);
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+  transition: transform .15s ease, background .15s ease, border-color .15s ease;
+}
+.rf-btn:active { transform: scale(.93); }
+.rf-btn .rf-ico { display: block; width: 18px; height: 18px; }
+.rf-btn.is-spinning .rf-ico { animation: rf-spin .8s linear infinite; }
+@keyframes rf-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.rf-btn:focus-visible { outline: 2px solid var(--gold, #c9a227); outline-offset: 2px; }
+.home-shell:not(.light) .rf-btn { border-color: rgba(255, 255, 255, .34); background: rgba(255, 255, 255, .10); color: #fff; box-shadow: none; }
+.home-shell.light .rf-btn { border-color: var(--gold); background: #fff; color: var(--gold-dark); }
+.dc-hero .rf-btn { border-color: rgba(255, 255, 255, .36); background: rgba(255, 255, 255, .12); color: #fff; box-shadow: none; }
+.dc-hero .rf-btn:active { background: rgba(255, 255, 255, .26); }
+.zoom-top .rf-btn { border-color: rgba(255, 255, 255, .36); background: rgba(255, 255, 255, .14); color: #fff; box-shadow: none; }
+.rf-btn.rf-mold { margin-left: auto; align-self: center; }
+.ed-top .rf-btn.rf-ed { align-self: center; }
+@media (prefers-reduced-motion: reduce) {
+  .rf-btn.is-spinning .rf-ico { animation-duration: 1.6s; }
+}
+@media print {
+  .rf-btn, .rf-btn * { display: none !important; visibility: hidden !important; }
+}
+
+/* ── #12021/#12036/#12048/#12060 — slim 2-row zoom overlay header ─────────
+   Row 1 (nowrap): item code (ellipsis) · 🔄 · ONE print pill · ✕ circle.
+   Row 2 (nowrap): − | 100% | + | 맞춤 [· 2026년 12월 · 81호기 (P2 only)].
+   Never wraps to a 3rd row on a 390px iPhone; leaves maximum room for the
+   sheet itself. */
+.zoom-top.zoom-top-slim {
+  flex-wrap: nowrap; align-items: center; gap: 8px;
+  padding: 2px 2px 8px; min-width: 0;
+}
+.zoom-top-slim .zoom-code { flex: 1 1 auto; min-width: 0; font-size: 15px; }
+.zoom-top-slim .zoom-top-actions { flex: 0 0 auto; flex-wrap: nowrap; gap: 6px; min-width: 0; }
+.zoom-top-slim .rf-btn { width: 38px; height: 38px; min-width: 38px; min-height: 38px; }
+.zoom-top-slim .zoom-print-btn {
+  min-height: 38px; height: 38px; padding: 2px 12px 2px 2px; gap: 6px;
+  font-size: 13px; white-space: nowrap; flex: 0 0 auto;
+}
+.zoom-top-slim .zoom-print-btn .printer-tile { width: 30px; height: 30px; }
+.zoom-top-slim .zoom-print-btn .printer-tile svg { width: 18px; height: 18px; }
+.zoom-top-slim .zoom-print-btn .txt .bi { flex-direction: row; align-items: baseline; gap: 4px; }
+.zoom-top-slim .zoom-print-btn .txt .bi-sub { display: none; }
+.zoom-x {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 38px; height: 38px; min-width: 38px; min-height: 38px; padding: 0; flex: 0 0 auto;
+  border-radius: 50%; border: 1px solid rgba(255, 255, 255, .34);
+  background: rgba(255, 255, 255, .14); color: #fff;
+  font-size: 16px; font-weight: 800; line-height: 1;
+  -webkit-tap-highlight-color: transparent;
+}
+.zoom-x:active { background: rgba(255, 255, 255, .28); }
+.a4-toolbar.overlay {
+  flex-wrap: nowrap; align-items: center; justify-content: center;
+  gap: 5px; padding: 0 0 8px; overflow: hidden; max-width: 100%;
+}
+.a4-toolbar.overlay .a4-zbtn {
+  flex: 0 0 auto; min-height: 40px; min-width: 40px; height: 40px;
+  padding: 0 12px; border-radius: 999px; gap: 0;
+}
+.a4-toolbar.overlay .a4-zbtn-ico { width: 40px; padding: 0; }
+.a4-toolbar.overlay .a4-zico { font-size: 19px; }
+.a4-toolbar.overlay .a4-zpct { font-size: 13px; min-width: 44px; text-align: center; display: inline-block; }
+.a4-toolbar.overlay .a4-zbtn-fit { padding: 0 13px; }
+.a4-toolbar.overlay .a4-zbtn-fit .bi { flex-direction: row; align-items: baseline; gap: 4px; font-size: 13px; line-height: 1; }
+.a4-toolbar.overlay .a4-zlab { flex-direction: row; align-items: baseline; gap: 4px; }
+.a4-ym-badge {
+  flex: 0 1 auto; min-width: 0; max-width: 44%;
+  display: inline-flex; align-items: center; height: 32px; padding: 0 10px;
+  margin-left: 2px; border-radius: 999px;
+  background: rgba(255, 255, 255, .14); border: 1px solid rgba(255, 255, 255, .28);
+  color: #fff; font-size: 11.5px; font-weight: 800; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+/* P2 overlay body: the check sheet canvas inside the shared A4 fitter */
+#a4-sheet-overlay > .chk-sheet { transform: none; }
+@media (max-width: 360px) {
+  .zoom-top-slim .zoom-code { font-size: 13.5px; }
+  .zoom-top-slim .zoom-print-btn { font-size: 12px; padding-right: 9px; }
+  .a4-ym-badge { font-size: 10.5px; padding: 0 8px; }
 }

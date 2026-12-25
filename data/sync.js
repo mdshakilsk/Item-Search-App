@@ -21,6 +21,7 @@
   var POLL_MS = 8000;
   var RETRY_MS = 5000;
   var REQUEST_TIMEOUT_MS = 15000;
+  var FOCUS_THROTTLE_MS = 5000;   /* tab regains focus / comes online: silent pull at most every 5s */
 
   /* 3-tier PIN access control (no secrets here) and owner-only access logs. */
   var AUTH_ROOT = "shinsung_auth_config";
@@ -130,7 +131,7 @@
   }
 
   /* ── tiny XHR helper (no Promise dependency, safe in every WebView) ── */
-  function request(method, url, body, cb) {
+  function request(method, url, body, cb, timeoutMs) {
     if (!hasXHR()) { cb(false, 0, null); return; }
     var settled = false;
     function fin(ok, code, data) { if (settled) return; settled = true; try { cb(ok, code, data); } catch (e) {} }
@@ -140,7 +141,7 @@
       if (body !== null && body !== undefined) {
         try { xhr.setRequestHeader("Content-Type", "application/json"); } catch (e1) {}
       }
-      xhr.timeout = REQUEST_TIMEOUT_MS;
+      xhr.timeout = (Number(timeoutMs) > 0) ? Number(timeoutMs) : REQUEST_TIMEOUT_MS;
       xhr.onreadystatechange = function () {
         if (xhr.readyState !== 4) return;
         var ok = xhr.status >= 200 && xhr.status < 300;
@@ -259,7 +260,7 @@
     }
   }
 
-  function finishApply(out, remoteKeys) {
+  function finishApply(out, remoteKeys, notify) {
     /* keys that exist only on this device (e.g. edits from before sync was
        enabled) are uploaded once so every other device receives them. */
     var now = Date.now();
@@ -282,12 +283,13 @@
     });
     saveMeta();
     if (countKeys(pending)) scheduleFlush(120);
-    if (out.changed && hooks.onRemoteChange) {
+    if (notify !== false && out.changed && hooks.onRemoteChange) {
       try { hooks.onRemoteChange(); } catch (e) {}
     }
+    return !!out.changed;
   }
 
-  function applyEntries(data) {
+  function applyEntries(data, notify) {
     var out = { changed: false, localNewer: [] };
     var remoteKeys = {};
     if (data && typeof data === "object") {
@@ -297,7 +299,7 @@
         applyEntry(key, data[enc], out);
       });
     }
-    finishApply(out, remoteKeys);
+    return finishApply(out, remoteKeys, notify);
   }
 
   function applyOne(key, entry) {
@@ -305,29 +307,49 @@
     var remoteKeys = {};
     remoteKeys[key] = true;
     applyEntry(key, entry, out);
-    finishApply(out, remoteKeys);
+    return finishApply(out, remoteKeys, true);
   }
 
   /* ── full hydrate (GET) ──────────────────────────────────────────── */
-  function pullAll(cb) {
-    if (!started || !hasXHR()) { if (cb) cb(false); return; }
-    if (pulling) { if (cb) cb(true); return; }
-    if (!onlineNow()) { setStatus("offline", "offline"); if (cb) cb(false); return; }
+  var pullWaiters = [];
+  function drainPullWaiters(ok, info) {
+    var w = pullWaiters; pullWaiters = [];
+    for (var i = 0; i < w.length; i++) { try { w[i](ok, info); } catch (e) {} }
+  }
+  /* opts: { timeoutMs, notify } — notify:false skips hooks.onRemoteChange
+     so the caller (Refresh / pre-print pull) re-renders itself. All callers
+     waiting on an in-flight pull are answered when that pull finishes. */
+  function pullAll(cb, opts) {
+    opts = opts || {};
+    if (!started || !hasXHR()) { if (cb) cb(false, { changed: false, unsupported: true }); return; }
+    if (pulling) { if (cb) pullWaiters.push(cb); return; }
+    if (!onlineNow()) { setStatus("offline", "offline"); if (cb) cb(false, { changed: false, offline: true }); return; }
+    if (cb) pullWaiters.push(cb);
     pulling = true;
+    var tmo = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : REQUEST_TIMEOUT_MS;
     request("GET", DB_URL + "/" + ROOT + ".json", null, function (ok, code, data) {
       pulling = false;
       if (!ok) {
         setStatus("offline", "read");
-        if (cb) cb(false);
+        drainPullWaiters(false, { changed: false, error: "read", offline: code === 0 });
         scheduleRetry();
         return;
       }
       lastSyncAt = Date.now();
-      applyEntries((data && typeof data === "object") ? data : {});
+      var changed = applyEntries((data && typeof data === "object") ? data : {}, opts.notify !== false);
       status = "live"; lastError = "";
       notifyStatus();
-      if (cb) cb(true);
-    });
+      drainPullWaiters(true, { changed: changed, at: lastSyncAt });
+    }, tmo);
+  }
+
+  /* Refresh button / pre-print pull: one best-effort GET with an optional
+     short timeout. Silent (no toast, no hook re-render). cb(ok, { changed }) */
+  function pullNow(timeoutMs, cb) {
+    if (typeof timeoutMs === "function") { cb = timeoutMs; timeoutMs = 0; }
+    if (!started || !hasXHR()) { if (cb) cb(false, { changed: false, unsupported: true }); return; }
+    if (!onlineNow()) { setStatus("offline", "offline"); if (cb) cb(false, { changed: false, offline: true }); return; }
+    pullAll(cb, { timeoutMs: timeoutMs || REQUEST_TIMEOUT_MS, notify: false });
   }
 
   /* ── realtime stream (Firebase REST SSE: put / patch events) ─────── */
@@ -430,13 +452,28 @@
   }
 
   /* ── lifecycle ───────────────────────────────────────────────────── */
-  function onOnline() {
+  var lastAutoPullAt = 0;
+  /* Waking a phone/PC or switching back to the tab silently fetches fresh
+     temperatures (throttled so rapid focus changes cost one request). */
+  function autoPull(flushLogQueue) {
     if (!started) return;
+    var now = Date.now();
+    if (now - lastAutoPullAt < FOCUS_THROTTLE_MS) return;
+    lastAutoPullAt = now;
+    if (!onlineNow()) return;
     if (!es) connectSSE();
     pullAll();
     if (countKeys(pending)) flushPending();
     flushAuthPending();
-    flushLogs();
+    if (flushLogQueue) flushLogs();
+  }
+  function onOnline() {
+    if (!started) return;
+    lastAutoPullAt = 0;
+    autoPull(true);
+  }
+  function onFocus() {
+    autoPull(false);
   }
   function onOffline() {
     if (!started) return;
@@ -446,9 +483,7 @@
   function onVisibility() {
     try {
       if (!started || !document || document.visibilityState === "hidden") return;
-      if (!es) connectSSE();
-      pullAll();
-      if (countKeys(pending)) flushPending();
+      autoPull(false);
     } catch (e) {}
   }
 
@@ -459,7 +494,7 @@
     hooks.onRemoteChange = (opts && opts.onRemoteChange) || null;
     loadMeta();
     started = true;
-    try { if (typeof window.addEventListener === "function") { window.addEventListener("online", onOnline); window.addEventListener("offline", onOffline); } } catch (e) {}
+    try { if (typeof window.addEventListener === "function") { window.addEventListener("online", onOnline); window.addEventListener("offline", onOffline); window.addEventListener("focus", onFocus); } } catch (e) {}
     try { if (document && typeof document.addEventListener === "function") document.addEventListener("visibilitychange", onVisibility); } catch (e2) {}
     if (!hasXHR()) { setStatus("offline", "no-request"); return; }
     if (!onlineNow()) { setStatus("offline", "offline"); return; }
@@ -780,6 +815,7 @@
     flushNow: function (cb) { flushPending(cb); },
     manualSync: manualSync,
     pull: pullAll,
+    pullNow: pullNow,
     tombstoneAll: tombstoneAll,
     getStatus: getStatus,
     getMeta: function () { try { return JSON.parse(JSON.stringify(meta)); } catch (e) { return {}; } },

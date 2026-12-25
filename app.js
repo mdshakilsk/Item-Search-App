@@ -91,7 +91,7 @@
   function clean(v) { return String(v == null ? "" : v).replace(/\\n/g, " ").trim(); }
 
   /* ── i18n: Korean primary on top, selected language underneath ── */
-  var I18N = window.__AAITTEM_I18N__ || { order: ["ko"], langs: {}, packs: {}, defaultLang: "bn" };
+  var I18N = window.__AAITTEM_I18N__ || { order: ["ko"], langs: {}, packs: {}, defaultLang: "ko" };
   var LANG_ORDER = I18N.order || ["ko"];
   var LANG_META = I18N.langs || {};
   var PACKS = {};
@@ -681,7 +681,7 @@
     var app = $("#app");
     app.innerHTML = '<main class="page dc-page auth-page">' +
       '<header class="dc-hero auth-hero">' +
-        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="dc-back">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="dc-back">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + refreshBtnHtml() + langPillHtml(true) + '</div>' +
         '<h1>' + bi("dc.title") + '</h1>' +
       '</header>' +
       '<section class="auth-card" id="auth-card">' + innerHtml + '</section>' +
@@ -2199,7 +2199,7 @@
     var canOk = !!picked;
     var html = '<div class="mold-panel" id="mold-panel">' +
       '<div class="mold-head"><h2 class="mold-panel-title">' + bi("home.moldTitle") + '</h2>' +
-      '<span class="mold-chosen" role="status">' + esc(hasMold ? biText("home.moldChosen", { n: n }) : "") + '</span></div>' +
+      '<span class="mold-chosen" role="status">' + esc(hasMold ? biText("home.moldChosen", { n: n }) : "") + '</span>' + refreshBtnHtml("rf-mold") + '</div>' +
       '<p class="mold-panel-sub">' + bi("home.machineChosen", { m: h.machine }) + (q ? ' · “' + esc(q) + '”' : '') + '</p>' +
       '<p class="mold-panel-hint">' + bi("home.moldPanelHint") + '</p>';
     if (ps.mode === "family" && ps.family && ps.family.familyOtherFile) {
@@ -2475,6 +2475,7 @@
         '<div class="home-top">' +
           '<div class="hero-head"><h1 class="hero-title">' + bi("app.title") + '</h1><p class="hero-sub">' + bi("app.subtitle") + '</p></div>' +
           '<div class="home-top-actions">' +
+            refreshBtnHtml("rf-home") +
             langPillHtml(false) +
             '<button type="button" class="dc-open-btn" data-action="open-dc" aria-label="' + attr(biText("home.dcAria")) + '"><span class="plus" aria-hidden="true">＋</span>' + bi("home.dc") + '</button>' +
           '</div>' +
@@ -3063,6 +3064,9 @@
   }
 
   var DOC_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H6a1.5 1.5 0 0 0-1.5 1.5v16A1.5 1.5 0 0 0 6 21.5h12a1.5 1.5 0 0 0 1.5-1.5V8Z"/><path d="M14 2.5V7a1 1 0 0 0 1 1h4.5"/><path d="M8 12.5h8"/><path d="M8 16h8"/></svg>';
+  /* #12021/#12060 — 체크시트 is its own page now: the Detail sheet button
+     opens the check sheet view (Page 2 only). */
+  var CHK_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="M8.5 12.3l2.4 2.4 4.7-4.8"/><path d="M8.5 17h7"/></svg>';
 
   function renderDetail() {
     var app = $("#app");
@@ -3085,7 +3089,7 @@
 
     var html = '<main class="page">' +
       '<div class="detail-top"><button type="button" class="btn-back" data-action="back-detail">← ' + bi(d.fromChoices ? "detail.backMold" : "detail.backNew") + '</button>' +
-      '<div class="detail-top-actions">' + langPillHtml(true) + (authIsUnlocked() ? '<button type="button" class="btn btn-ghost" data-action="edit-item">✎ ' + bi("detail.edit") + '</button>' : '') + '</div></div>' +
+      '<div class="detail-top-actions">' + refreshBtnHtml() + langPillHtml(true) + (authIsUnlocked() ? '<button type="button" class="btn btn-ghost" data-action="edit-item">✎ ' + bi("detail.edit") + '</button>' : '') + '</div></div>' +
       (d.note ? '<p class="other-file-note">' + esc(d.note) + '</p>' : '') +
       '<section class="detail-card"><div class="detail-hero">' +
         '<div class="detail-head-row"><div class="detail-head-main"><div class="badge-row">' +
@@ -3097,7 +3101,9 @@
         (clean(item.name) ? '<p class="detail-name">' + esc(clean(item.name)) + '</p>' : '') +
         '</div><div class="std-open-wrap">' +
         '<p class="std-open-label">' + bi("detail.stdOpen") + '</p>' +
-        '<button type="button" class="std-open-btn" data-action="open-standard" aria-label="' + attr(biText("detail.stdOpenAria")) + '" title="' + attr(K("detail.stdOpen")) + '">' + DOC_ICON_SVG + '</button></div></div>' +
+        '<button type="button" class="std-open-btn" data-action="open-standard" aria-label="' + attr(biText("detail.stdOpenAria")) + '" title="' + attr(K("detail.stdOpen")) + '">' + DOC_ICON_SVG + '</button>' +
+        '<p class="std-open-label std-open-label-chk">' + bi("cs.title") + '</p>' +
+        '<button type="button" class="std-open-btn chk-open-btn" data-action="open-check" aria-label="' + attr(biText("cs.title") + " — " + biText("detail.stdOpenAria")) + '" title="' + attr(K("cs.title")) + '">' + CHK_ICON_SVG + '</button></div></div>' +
         '<div class="big-boxes">' +
           [{ k: "detail.rubber", v: clean(item.rubber) || "—", mono: true }, { k: "detail.cv", v: clean(item.cv) || "—", mono: true }, { k: "detail.car", v: clean(item.car) || "—", mono: false }, { k: "detail.client", v: clean(item.client) || "—", mono: false }].map(function (f) {
             return '<div class="big-box"><p class="k">' + bi(f.k) + '</p><p class="v' + (f.mono ? " mono" : "") + '">' + esc(f.v) + '</p></div>';
@@ -3650,13 +3656,18 @@
     return '<span class="a4-zko">' + esc(ko) + '</span>' +
       (sub && sub !== ko ? '<span class="a4-zsub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : '');
   }
-  function stdZoomToolbarHtml(scope, id, machine) {
+  /* #12048 — slim single-line zoom bar: − | 100% | + | 맞춤 (short labels,
+     never wraps on a 390px phone). P2 overlay appends a compact
+     "2026년 12월 · 81호기" badge; the P1 overlay never shows month/machine. */
+  function stdZoomToolbarHtml(scope, opts) {
+    opts = opts || {};
+    var badge = opts.badgeHtml || "";
     return '<div class="a4-toolbar ' + scope + ' no-print" role="group" aria-label="A4" data-a4-toolbar="' + scope + '">' +
-      '<button type="button" class="a4-zbtn" data-a4-zoom="out" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomOut")) + '" title="' + attr(biText("std.zoomOut")) + '"><span class="a4-zico" aria-hidden="true">−</span><span class="a4-zlab">' + zoomLabelHtml("std.zoomOut") + '</span></button>' +
-      '<button type="button" class="a4-zbtn a4-zbtn-pct" data-a4-zoom="reset" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomReset")) + '" title="' + attr(biText("std.zoomReset")) + '"><span class="a4-zpct" data-a4-pct="' + scope + '">100%</span><span class="a4-zlab">' + zoomLabelHtml("std.zoomReset") + '</span></button>' +
-      '<button type="button" class="a4-zbtn" data-a4-zoom="in" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomIn")) + '" title="' + attr(biText("std.zoomIn")) + '"><span class="a4-zico" aria-hidden="true">+</span><span class="a4-zlab">' + zoomLabelHtml("std.zoomIn") + '</span></button>' +
-      '<button type="button" class="a4-zbtn a4-zbtn-fit" data-a4-zoom="fit" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomFit")) + '" title="' + attr(biText("std.zoomFit")) + '"><span class="a4-zico a4-zico-fit" aria-hidden="true">⤢</span><span class="a4-zlab">' + zoomLabelHtml("std.zoomFit") + '</span></button>' +
-      (scope === "overlay" && id != null ? '<span class="a4-ym-wrap" role="group" aria-label="' + attr(biText("cs.ymTitle")) + '">' + checkYMSelectHtml(id, "overlay", machine) + '</span>' : '') +
+      '<button type="button" class="a4-zbtn a4-zbtn-ico" data-a4-zoom="out" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomOut")) + '" title="' + attr(biText("std.zoomOut")) + '"><span class="a4-zico" aria-hidden="true">−</span></button>' +
+      '<button type="button" class="a4-zbtn a4-zbtn-pct" data-a4-zoom="reset" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomReset")) + '" title="' + attr(biText("std.zoomReset")) + '"><span class="a4-zpct" data-a4-pct="' + scope + '">100%</span></button>' +
+      '<button type="button" class="a4-zbtn a4-zbtn-ico" data-a4-zoom="in" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomIn")) + '" title="' + attr(biText("std.zoomIn")) + '"><span class="a4-zico" aria-hidden="true">+</span></button>' +
+      '<button type="button" class="a4-zbtn a4-zbtn-fit" data-a4-zoom="fit" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomFit")) + '" title="' + attr(biText("std.zoomFit")) + '"><span class="a4-zlab">' + bi("std.zoomFit") + '</span></button>' +
+      badge +
     '</div>';
   }
   /* Canonical A4 landscape canvas: the sheet is ALWAYS laid out at a fixed
@@ -3675,17 +3686,17 @@
       ? '<img class="orig-img" src="' + attr(standardOriginalUrl()) + '" alt="' + attr(biText("std.origAlt")) + '">'
       : ctx.sheetHtml;
   }
-  /* Full-screen overlay = Page 1 (성형조건표) + Page 2 (월 공정 자주 검사
-     체크 시트) stacked on the SAME 1122×794 px canvases with a clean gap;
-     ONE transform: scale() zooms both pages together. */
+  /* #12021 — Page 1 and Page 2 are NEVER stacked: the 성형조건표 overlay is
+     strictly ONE 1122×794 A4 sheet (성형조건표 only). The 체크시트 opens in
+     its own view / its own overlay (openChkZoom). */
   function stdOverlayPairHtml(ctx, st, check) {
-    var inner = stdPreviewInnerHtml(ctx, st);
-    return '<div class="a4-stage" id="a4-stage-overlay">' +
-      '<div class="a4-sheet-fit a4-pair-fit std-container" id="a4-sheet-overlay" data-pages="2">' +
-        '<div class="a4-pair-page" id="a4-page1-overlay">' + inner + '</div>' +
-        '<div class="a4-pair-gap" aria-hidden="true"></div>' +
-        '<div class="a4-pair-page a4-pair-page2" id="a4-page2-overlay"><div class="chk-sheet" id="chk-sheet-overlay">' + checkSheetHtml(check, { machine: st.machine || 0 }) + '</div></div>' +
-      '</div></div>';
+    return stdSheetWrapHtml(stdPreviewInnerHtml(ctx, st), "overlay");
+  }
+  /* #12048 — compact "YYYY년 M월 · N호기" badge for the 체크시트 (P2) overlay. */
+  function chkOverlayBadgeHtml(id, machine) {
+    var ym = getCheckYM(id);
+    var m = getCheckMachine(id, machine || 0);
+    return '<span class="a4-ym-badge" id="chk-ym-badge">' + esc(ym.y + "년 " + ym.m + "월 · " + m + "호기") + '</span>';
   }
   function applyStdZoom(scope) {
     if (scope !== "overlay") scope = "inline";
@@ -3805,20 +3816,25 @@
     return it ? it.code : "";
   }
   function printSplitSheet(which) {
-    var root = document.documentElement;
-    var cls = which === "p1" ? "print-only-p1" : "print-only-p2";
-    try { root.classList.remove("print-only-p1", "print-only-p2"); root.classList.add(cls); } catch (e) {}
-    var done = false;
-    var clear = function () {
-      if (done) return;
-      done = true;
-      try { root.classList.remove("print-only-p1", "print-only-p2"); } catch (e) {}
-      try { window.removeEventListener("afterprint", clear); } catch (e) {}
-    };
-    try { window.addEventListener("afterprint", clear); } catch (e) {}
-    recordAccessLog(which === "p1" ? "print_p1" : "print_p2", { code: currentPrintCode(), which: which });
-    try { window.print(); } catch (e) {}
-    setTimeout(clear, 2000);
+    /* #11967 — pull the latest Firebase data (max ~1.5s, best effort) and
+       redraw the open sheet BEFORE the print dialog so the printed
+       작업표준서 / 체크시트 always carries the newest edited temperatures. */
+    pullBeforePrint(function () {
+      var root = document.documentElement;
+      var cls = which === "p1" ? "print-only-p1" : "print-only-p2";
+      try { root.classList.remove("print-only-p1", "print-only-p2"); root.classList.add(cls); } catch (e) {}
+      var done = false;
+      var clear = function () {
+        if (done) return;
+        done = true;
+        try { root.classList.remove("print-only-p1", "print-only-p2"); } catch (e) {}
+        try { window.removeEventListener("afterprint", clear); } catch (e) {}
+      };
+      try { window.addEventListener("afterprint", clear); } catch (e) {}
+      recordAccessLog(which === "p1" ? "print_p1" : "print_p2", { code: currentPrintCode(), which: which });
+      try { window.print(); } catch (e) {}
+      setTimeout(clear, 2000);
+    });
   }
   function printSplitBtnHtml(btnClass, which) {
     var key = which === "p1" ? "std.printP1" : "std.printP2";
@@ -3834,59 +3850,32 @@
       return;
     }
     var preview = stdSheetWrapHtml(stdPreviewInnerHtml(ctx, st), "inline");
-    var check = getCheckSheet(st.id, st.machine || 0);
-    /* #10400 — check-sheet source-file caption removed from the page-2 header
-       (no .xls/.xlsx file or sheet names are shown anywhere in the UI). */
-    /* Page 2: the item's verbatim 체크시트 grid, directly beneath the
-       성형 작업표준서 page (when one exists). Tapping it opens the zoomable
-       full-screen check sheet preview (zoom + Print). */
-    var page2Html = check ? (
-      '<section class="std-page2" id="std-page2" aria-label="' + attr(biText("cs.title") + ' ' + ctx.item.code + ' 2 / 2') + '">' +
-        '<div class="std-page2-head no-print">' +
-          '<div class="std-page2-head-top">' +
-            '<span class="std-page2-title">' + bi("cs.title") + '</span>' +
-            '<span class="std-page2-ym" role="group" aria-label="' + attr(biText("cs.ymTitle")) + '">' + checkYMSelectHtml(st.id, "inline", st.machine || 0) + '</span>' +
-            '<span class="std-page2-count">2 / 2</span>' +
-          '</div>' +
-        '</div>' +
-        '<div class="print-sheet chk-print std-page2-sheet" id="print-sheet-2" role="button" tabindex="0" aria-label="' + attr(biText("cs.title") + ' ' + ctx.item.code + ' — ' + biText("std.zoomAria")) + '">' +
-          '<div class="chk-scroll" id="chk-scroll-inline">' +
-            '<div class="chk-stage" id="chk-stage-inline"><div class="chk-sheet" id="chk-sheet-inline">' + checkSheetHtml(check, { machine: st.machine || 0 }) + '</div></div>' +
-          '</div>' +
-        '</div>' +
-      '</section>'
-    ) : "";
-
+    /* #12021/#12036/#12060 — 성형 작업표준서 shows ONLY Page 1 (성형조건표):
+       no stacked 체크시트 underneath, no print hint line, and only the
+       조건표 인쇄 button (+ 크게 보기). The 체크시트 has its own view with its
+       own 체크시트 인쇄 button. */
     app.innerHTML = '<main class="page">' +
       '<div class="std-page-top"><button type="button" class="btn-back" data-action="std-back">← ' + bi(st.fromEditor ? "ed.back" : (st.fromNew ? "dc.back" : "std.backDetail")) + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
-      '<section class="std-card' + (check ? ' has-check-page' : '') + '">' +
+      '<section class="std-card">' +
         '<div class="std-head"><div class="std-icon-tile">' + DOC_ICON_SVG + '</div><div class="std-head-main"><h2>' + bi("std.title") + '</h2>' +
           '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
-        '<div class="std-actions no-print"><span class="hint">' + bi("std.printHint") + '</span>' +
+        '<div class="std-actions no-print">' +
+          refreshBtnHtml() +
           (ctx.is2520431 ? '<button type="button" class="btn btn-ghost" id="std-orig-btn" data-action="std-toggle-original" aria-label="' + attr(biText(st.showOriginal ? "std.showFormAria" : "std.originalPhotoAria")) + '">' + esc(biText(st.showOriginal ? "std.showForm" : "std.originalPhoto")) + '</button>' : '') +
           '<button type="button" class="btn btn-ghost" data-action="std-zoom" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
           printSplitBtnHtml("std-print-btn std-print-btn-p1", "p1") +
-          (check ? printSplitBtnHtml("std-print-btn std-print-btn-p2", "p2") : '') +
         '</div>' +
         '<div class="print-sheet" id="print-sheet" role="button" tabindex="0" aria-label="' + attr(biText("std.previewAria")) + '"><div id="print-sheet-slot" class="a4-scroll">' + preview + '</div></div>' +
-        page2Html +
         '<p class="std-note no-print">' + bi("std.note") + '</p>' +
       '</section></main>';
 
     var sheetEl = $("#print-sheet");
     sheetEl.addEventListener("click", function () { openStdZoom(); });
     sheetEl.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openStdZoom(); } });
-    var sheet2El = $("#print-sheet-2");
-    if (check && sheet2El && sheet2El.addEventListener) {
-      sheet2El.addEventListener("click", function () { openCheckSheet(st.id, "standard"); });
-      sheet2El.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openCheckSheet(st.id, "standard"); } });
-    }
     /* Inline preview is a fixed 100% A4 fit (no zoom toolbar, no inline
        pinch) — zoom + print live in the full-screen overlay. */
     state.stdZoom.inline = 1;
     applyStdZoom("inline");
-    fitCheckSheets();
-    bindCheckYMSelects(app);
   }
 
   function openStdZoom() {
@@ -3894,28 +3883,61 @@
     var ctx = standardContext(st.id, st.machine || 0);
     if (!ctx) return;
     var inner = stdPreviewInnerHtml(ctx, st);
-    var check = getCheckSheet(st.id, st.machine || 0);
     var z = $("#zoom-root");
     state.stdZoom.overlay = 1;
-    z.innerHTML = '<div class="zoom-backdrop no-print" id="std-zoom">' +
-      '<div class="zoom-top"><span class="mono bold zoom-code">' + esc(ctx.item.code) + '</span>' +
+    /* #12048 — 2 slim rows: (1) code | 🔄 | 조건표 인쇄 | ✕  (2) − 100% + 맞춤.
+       #12021 — ONLY Page 1 (성형조건표 is never stacked with 체크시트). */
+    z.innerHTML = '<div class="zoom-backdrop no-print" id="std-zoom" data-zoom-kind="p1">' +
+      '<div class="zoom-top zoom-top-slim"><span class="mono bold zoom-code">' + esc(ctx.item.code) + '</span>' +
         '<div class="zoom-top-actions">' +
+          refreshBtnHtml() +
           printSplitBtnHtml("zoom-print-btn no-print zoom-print-btn-p1", "p1") +
-          (check ? printSplitBtnHtml("zoom-print-btn no-print zoom-print-btn-p2", "p2") : '') +
-          '<button type="button" class="zoom-close" data-action="close-zoom" aria-label="' + attr(biText("detail.zoomCloseAria")) + '">✕ ' + esc(biText("detail.zoomClose")) + '</button>' +
+          '<button type="button" class="zoom-x" data-action="close-zoom" aria-label="' + attr(biText("detail.zoomCloseAria")) + '" title="' + attr(K("detail.zoomClose")) + '">✕</button>' +
         '</div>' +
       '</div>' +
-      '<div class="zoom-body a4-body">' + stdZoomToolbarHtml("overlay", st.id, st.machine || 0) +
-        '<div class="a4-scroll" id="a4-scroll-overlay">' + (check ? stdOverlayPairHtml(ctx, st, check) : stdSheetWrapHtml(inner, "overlay")) + '</div>' +
+      '<div class="zoom-body a4-body">' + stdZoomToolbarHtml("overlay") +
+        '<div class="a4-scroll" id="a4-scroll-overlay">' + stdSheetWrapHtml(inner, "overlay") + '</div>' +
       '</div></div>';
     var bd = $("#std-zoom");
     if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "std-zoom") closeZoom(); });
     bindStdZoomButtons();
     bindA4Zoom("overlay");
-    bindCheckYMSelects(z);
     applyStdZoom("overlay");
     /* WebViews sometimes report 0×0 on the first synchronous layout pass:
        re-measure on the next frame so 맞춤 always fits the real screen. */
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(function () { applyStdZoom("overlay"); });
+    setTimeout(function () { if ($("#a4-scroll-overlay")) applyStdZoom("overlay"); }, 60);
+  }
+
+  /* #12021/#12048 — 체크시트 (P2) full-screen overlay: strictly Page 2 only,
+     same slim 2-row header (code | 🔄 | 체크시트 인쇄 | ✕  /  − 100% + 맞춤 ·
+     "2026년 12월 · 81호기" badge). */
+  function openChkZoom() {
+    var id = (state.view === "checkSheet" && state.checkSheet && state.checkSheet.id != null) ? state.checkSheet.id : null;
+    if (id == null) return;
+    var ctx = checkContext(id);
+    if (!ctx) return;
+    var m = getCheckMachine(id, 0);
+    var z = $("#zoom-root");
+    state.stdZoom.overlay = 1;
+    z.innerHTML = '<div class="zoom-backdrop no-print" id="std-zoom" data-zoom-kind="p2">' +
+      '<div class="zoom-top zoom-top-slim"><span class="mono bold zoom-code">' + esc(ctx.item.code) + '</span>' +
+        '<div class="zoom-top-actions">' +
+          refreshBtnHtml() +
+          '<button type="button" class="zoom-print-btn no-print zoom-print-btn-p2" data-action="std-print" aria-label="' + attr(biText("std.printP2")) + '" title="' + attr(K("std.printP2")) + '"><span class="printer-tile">' + PRINTER_ICON_SVG + '</span><span class="txt">' + bi("std.printP2") + '</span></button>' +
+          '<button type="button" class="zoom-x" data-action="close-zoom" aria-label="' + attr(biText("detail.zoomCloseAria")) + '" title="' + attr(K("detail.zoomClose")) + '">✕</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="zoom-body a4-body">' + stdZoomToolbarHtml("overlay", { badgeHtml: chkOverlayBadgeHtml(id, m) }) +
+        '<div class="a4-scroll" id="a4-scroll-overlay"><div class="a4-stage" id="a4-stage-overlay"><div class="a4-sheet-fit std-container" id="a4-sheet-overlay" data-pages="1"><div class="chk-sheet" id="chk-sheet-overlay">' + ctx.html + '</div></div></div></div>' +
+      '</div></div>';
+    var bd = $("#std-zoom");
+    if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "std-zoom") closeZoom(); });
+    /* re-render the overlay body if the year/month/machine selector changes
+       while the P2 overlay is closed — here it is a static badge only */
+    bindStdZoomButtons();
+    bindA4Zoom("overlay");
+    applyStdZoom("overlay");
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(function () { applyStdZoom("overlay"); });
     setTimeout(function () { if ($("#a4-scroll-overlay")) applyStdZoom("overlay"); }, 60);
   }
@@ -3991,18 +4013,26 @@
       var ae = document.activeElement;
       if (!ae) return false;
       var tag = String(ae.tagName || "").toUpperCase();
-      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ae.isContentEditable === true;
+      /* #11967 — a focused <select> on a read-only view (e.g. the 체크시트
+         year/month/호기 dropdown) must not block live sync; only editors
+         keep their <select> untouched. */
+      if (tag === "INPUT" || tag === "TEXTAREA" || ae.isContentEditable === true) return true;
+      return isEditingView() && tag === "SELECT";
     } catch (e) { return false; }
   }
   function onSyncRemoteChange() {
     reloadData();
     try {
-      if (!isEditingView() && !isTypingNow()) {
+      if (!isEditingView() && !isTypingNow() && !dcHasUnsavedFormEdits()) {
         if (state.view === "detail" && state.detail.id != null && !ITEM_BY_ID.get(state.detail.id)) {
           state.view = "home"; state.detail.id = null;
         }
         var y = window.pageYOffset || 0;
+        var zkind = ($("#std-zoom") && (state.view === "standard" || state.view === "checkSheet")) ? state.view : "";
+        var zval = state.stdZoom.overlay;
         render();
+        if (zkind === "standard") { state.stdZoom.overlay = zval || 1; try { openStdZoom(); } catch (e4) {} }
+        else if (zkind === "checkSheet") { state.stdZoom.overlay = zval || 1; try { openChkZoom(); } catch (e4) {} }
         try { if (window.scrollTo) window.scrollTo(0, y); } catch (e2) {}
       }
     } catch (e3) {}
@@ -4028,6 +4058,175 @@
     var api = window.__AAITTEM_SYNC__;
     if (!api || typeof api.tombstoneAll !== "function") { if (cb) cb(false); return; }
     api.tombstoneAll(cb);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     #11967 / #11980 / #11992 — 🔄 REFRESH (icon-only, PIN-free) +
+     live-before-print best-effort sync
+     ═══════════════════════════════════════════════════════════════ */
+  /* Thin circular refresh arrow — the ONLY thing inside the refresh button
+     (user #11992: no visible text label on any page; aria-label/title carry
+     the translated name for accessibility and desktop hover). */
+  var REFRESH_ICON_SVG = '<svg class="rf-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>';
+  var RF_UI = { busy: false, lastAt: 0, lastPrintPullAt: 0 };
+  function refreshBtnHtml(extraClass) {
+    var cls = "rf-btn no-print" + (extraClass ? " " + extraClass : "");
+    var lab = biText("sync.refreshAria");
+    return '<button type="button" class="' + cls + '" data-action="refresh-now" aria-label="' + attr(lab) + '" title="' + attr(lab) + '"' + (RF_UI.busy ? ' aria-busy="true"' : '') + '>' + REFRESH_ICON_SVG + '</button>';
+  }
+  function setRefreshBusy(on) {
+    RF_UI.busy = !!on;
+    try {
+      $$(".rf-btn").forEach(function (b) {
+        if (on) b.classList.add("is-spinning"); else b.classList.remove("is-spinning");
+        b.setAttribute("aria-busy", on ? "true" : "false");
+      });
+    } catch (e) {}
+  }
+  function softSwUpdate() {
+    try {
+      if (typeof navigator !== "undefined" && navigator.serviceWorker && typeof navigator.serviceWorker.getRegistration === "function") {
+        navigator.serviceWorker.getRegistration().then(function (reg) {
+          if (reg && typeof reg.update === "function") {
+            try { var p = reg.update(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+          }
+        }).catch(function () {});
+      }
+    } catch (e) {}
+  }
+  /* Unsaved typing that a full re-render would wipe: editor views keep their
+     draft in state (DOM inputs are live), Data Center owner forms (pin boxes,
+     device name, 화면 문구 inputs) live in the DOM only. */
+  function dcHasUnsavedFormEdits() {
+    try {
+      if (state.view !== "dataCenter") return false;
+      var dirty = false;
+      $$(".lbl-input[data-label-key]").forEach(function (inp) {
+        var k = inp.getAttribute("data-label-key");
+        var ov = labelOverride(k);
+        var saved = ov != null ? String(ov).trim() : "";
+        var cur = String(inp.value == null ? "" : inp.value).trim();
+        if (cur !== saved) dirty = true;
+      });
+      if (dirty) return true;
+      var dn = $("#owner-device-name");
+      if (dn && String(dn.value || "").trim() !== String(getDeviceName() || "").trim()) return true;
+      var pins = ["#owner-edit-pin", "#owner-edit-pin2", "#owner-master-pin", "#owner-master-pin2"];
+      for (var i = 0; i < pins.length; i++) { var el = $(pins[i]); if (el && el.value) return true; }
+    } catch (e) {}
+    return false;
+  }
+  function hasUnsavedInputs() {
+    return isEditingView() || isTypingNow() || dcHasUnsavedFormEdits();
+  }
+  /* Re-draw the open 성형조건표 / 체크시트 DOM from freshly reloaded data
+     (inline + zoom overlay) without leaving the current view. */
+  function refreshSheetDom() {
+    if (state.view === "standard") {
+      var st = state.standard;
+      if (!st || st.id == null) return;
+      var ctx = standardContext(st.id, st.machine || 0);
+      if (!ctx) return;
+      var slot = $("#print-sheet-slot");
+      if (slot) {
+        slot.innerHTML = stdSheetWrapHtml(stdPreviewInnerHtml(ctx, st), "inline");
+        state.stdZoom.inline = 1;
+        applyStdZoom("inline");
+      }
+      if ($("#std-zoom")) {
+        var keepZoom = state.stdZoom.overlay || 1;
+        openStdZoom();
+        setStdZoom("overlay", keepZoom);
+      }
+    } else if (state.view === "checkSheet") {
+      var st2 = state.checkSheet;
+      if (!st2 || st2.id == null) return;
+      var ctx2 = checkContext(st2.id);
+      if (!ctx2) return;
+      var sh = $("#chk-sheet");
+      if (sh) { sh.innerHTML = ctx2.html; fitCheckSheets(); }
+      var badge = $("#chk-ym-badge");
+      if (badge) badge.textContent = chkOverlayBadgeHtml(st2.id, 0).replace(/<[^>]+>/g, "");
+      if ($("#std-zoom")) {
+        var keep2 = state.stdZoom.overlay || 1;
+        openChkZoom();
+        setStdZoom("overlay", keep2);
+      }
+    }
+  }
+  /* After a successful pull: reload in-memory data and redraw the current
+     view; returns false (and leaves the screen untouched) when the user has
+     unsaved typing / a draft open. */
+  function rerenderAfterRefresh() {
+    reloadData();
+    if (hasUnsavedInputs()) return false;
+    var y = 0;
+    try { y = window.pageYOffset || 0; } catch (e) {}
+    var zkind = ($("#std-zoom") && (state.view === "standard" || state.view === "checkSheet")) ? state.view : "";
+    var zval = state.stdZoom.overlay;
+    render();
+    if (zkind === "standard") { state.stdZoom.overlay = zval || 1; try { openStdZoom(); } catch (e) {} }
+    else if (zkind === "checkSheet") { state.stdZoom.overlay = zval || 1; try { openChkZoom(); } catch (e) {} }
+    try { if (window.scrollTo) window.scrollTo(0, y); } catch (e2) {}
+    return true;
+  }
+  function isOnlineNow() {
+    try { return !(typeof navigator !== "undefined" && navigator.onLine === false); } catch (e) { return true; }
+  }
+  /* 🔄 Refresh (every page, no PIN): force a Firebase pull → apply → redraw
+     current view; softly ask sw.js for an update; crisp toast. */
+  function doRefreshNow() {
+    softSwUpdate();
+    if (RF_UI.busy) return;
+    var api = window.__AAITTEM_SYNC__;
+    var pull = (api && typeof api.pullNow === "function") ? api.pullNow : null;
+    if (!pull || !isOnlineNow()) {
+      try { reloadData(); if (!hasUnsavedInputs()) render(); } catch (e) {}
+      toast(biText("sync.refreshOffline"));
+      return;
+    }
+    setRefreshBusy(true);
+    RF_UI.lastAt = Date.now();
+    toast(biText("sync.refreshing"));
+    var finished = false;
+    var finish = function (ok) {
+      if (finished) return; finished = true;
+      setRefreshBusy(false);
+      if (!ok) {
+        try { reloadData(); if (!hasUnsavedInputs()) render(); } catch (e) {}
+        toast(biText("sync.refreshOffline"));
+        return;
+      }
+      if (api && typeof api.getStatus === "function") {
+        try { var stt = api.getStatus(); if (stt && stt.lastSyncAt) SYNC_UI.lastSyncAt = stt.lastSyncAt; } catch (e) {}
+      }
+      var drawn = false;
+      try { drawn = rerenderAfterRefresh(); } catch (e2) {}
+      updateSyncIndicator();
+      toast(biText(drawn ? "sync.refreshApplied" : "sync.refreshDraft"));
+    };
+    var timer = setTimeout(function () { finish(false); }, 12000);
+    try {
+      pull(10000, function (ok) { clearTimeout(timer); finish(!!ok); });
+    } catch (e3) { clearTimeout(timer); finish(false); }
+  }
+  /* Best-effort pull right before window.print(): 1.5s cap so printing
+     never hangs offline/slow; on success the sheet is redrawn with the
+     latest saved temperatures before the print dialog opens. */
+  function pullBeforePrint(cb) {
+    var api = window.__AAITTEM_SYNC__;
+    var pull = (api && typeof api.pullNow === "function") ? api.pullNow : null;
+    var done = false;
+    var fin = function () { if (done) return; done = true; try { cb(); } catch (e) {} };
+    if (!pull || !isOnlineNow()) { fin(); return; }
+    var hard = setTimeout(fin, 1800);
+    try {
+      pull(1500, function (ok) {
+        clearTimeout(hard);
+        if (ok) { try { reloadData(); refreshSheetDom(); } catch (e) {} }
+        fin();
+      });
+    } catch (e) { clearTimeout(hard); fin(); }
   }
 
   /* ═══════════════════════════════════════════════════════════════
@@ -4068,7 +4267,7 @@
       : '<span class="dc-role-badge editor">✎ ' + bi("auth.roleEditor") + '</span>';
     var lockBtn = '<button type="button" class="dc-lock-btn" data-action="dc-lock">🔒 ' + bi("auth.lock") + '</button>';
     var hero = '<header class="dc-hero">' +
-        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="dc-back">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + roleBadge + lockBtn + langPillHtml(true) + '</div>' +
+        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="dc-back">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + roleBadge + lockBtn + refreshBtnHtml() + langPillHtml(true) + '</div>' +
         '<h1>' + bi("dc.title") + '</h1>' +
         '<p class="dc-hero-sub">' + bi(pane === "backup" ? "dc.subBackup" : "dc.subItems") + '</p>' +
         '<div class="dc-stats-line"><span><b>' + stats.items + '</b>' + bi("dc.statItems") + '</span><span class="dot" aria-hidden="true">·</span><span><b>' + stats.standards + '</b>' + bi("dc.statStandards") + '</span><span class="dot" aria-hidden="true">·</span><span><b>' + stats.photos + '</b>' + bi("dc.statPhotos") + '</span></div>' +
@@ -4961,6 +5160,7 @@
       '<div class="ed-top">' +
         '<button type="button" class="btn-back ed-back" data-action="editor-cancel">← ' + bi(ed.returnTo === "detail" ? "ed.back" : "dc.back") + '</button>' +
         '<div class="ed-top-main"><p class="ed-code">' + esc(item.code) + '</p>' + (clean(item.name) ? '<p class="ed-name">' + esc(clean(item.name)) + '</p>' : '') + '</div>' +
+        refreshBtnHtml("rf-ed") +
         '<div class="ed-state-col">' +
           '<span class="ed-dirty" id="ed-dirty"' + (d.dirty ? "" : " hidden") + '>● ' + bi("ed.unsaved") + '</span>' +
           '<span class="ed-saved" id="ed-saved-badge"' + (ed.savedMsg && !d.dirty ? "" : " hidden") + '>' + bi("ed.savedBadge") + '</span>' +
@@ -5175,7 +5375,7 @@
       return '<label class="std-field' + (f.wide ? " wide" : "") + '"><span class="sl">' + bi(f.k) + '</span><input id="std-' + f.key + '" type="text" data-std-key="' + f.key + '" aria-label="' + attr(biText(f.k)) + '" autocomplete="off" value="' + attr(val) + '"></label>';
     };
 
-    var html = '<main class="page"><div class="detail-top"><button type="button" class="btn-back" data-action="std-editor-cancel">← ' + bi("ed.cancel") + '</button></div>' +
+    var html = '<main class="page"><div class="detail-top"><button type="button" class="btn-back" data-action="std-editor-cancel">← ' + bi("ed.cancel") + '</button><span class="spacer"></span>' + refreshBtnHtml() + '</div>' +
       '<section class="form-card">' +
         '<h2>' + bi("std.title") + ' <span class="mono" style="font-size:16px">' + esc(item.code) + '</span></h2>' +
         (clean(item.name) ? '<p class="form-sub">' + esc(clean(item.name)) + '</p>' : '') +
@@ -5426,12 +5626,6 @@
           state.stdZoom.inline = 1;
           applyStdZoom("inline");
         }
-        var check = getCheckSheet(st.id, st.machine || 0);
-        var inlineCheck = $("#chk-sheet-inline");
-        if (check && inlineCheck) {
-          inlineCheck.innerHTML = checkSheetHtml(check, { machine: st.machine || 0 });
-          fitCheckSheets();
-        }
       }
       if ($("#std-zoom")) {
         var keepZoom = state.stdZoom.overlay || 1;
@@ -5444,6 +5638,13 @@
         var sh = $("#chk-sheet");
         if (sh) sh.innerHTML = ctx2.html;
         fitCheckSheets();
+        var badge = $("#chk-ym-badge");
+        if (badge) badge.textContent = getCheckYM(id).y + "년 " + getCheckYM(id).m + "월 · " + m + "호기";
+        if ($("#std-zoom")) {
+          var keep2 = state.stdZoom.overlay || 1;
+          openChkZoom();
+          setStdZoom("overlay", keep2);
+        }
       }
     }
   }
@@ -5996,25 +6197,26 @@
       '<section class="std-card">' +
         '<div class="std-head"><div class="std-icon-tile">' + DOC_ICON_SVG + '</div><div class="std-head-main"><h2>' + bi("cs.title") + '</h2>' +
           '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
-        '<div class="std-actions no-print"><span class="hint">' + bi("std.printHint") + '</span>' +
-          '<div class="chk-zoom-bar no-print" role="group" aria-label="' + attr(biText("std.zoomAria")) + '">' +
-            '<button type="button" class="chk-zbtn" data-chk-zoom="out" aria-label="' + attr(biText("std.zoomOut")) + '">−</button>' +
-            '<span class="chk-zpct" id="chk-zoom-pct">' + Math.round(scale * 100) + '%</span>' +
-            '<button type="button" class="chk-zbtn" data-chk-zoom="in" aria-label="' + attr(biText("std.zoomIn")) + '">+</button>' +
-            '<button type="button" class="chk-zbtn chk-zbtn-reset" data-chk-zoom="reset" aria-label="' + attr(biText("std.zoomReset")) + '">1:1</button>' +
-          '</div>' +
-          '<button type="button" class="std-print-btn" data-action="std-print" aria-label="' + attr(biText("std.printAria")) + '" title="' + attr(K("std.print")) + '"><span class="printer-tile">' + PRINTER_ICON_SVG + '</span><span class="txt">' + bi("std.print") + '</span></button>' +
+        '<div class="std-actions no-print">' +
+          refreshBtnHtml() +
+          '<button type="button" class="btn btn-ghost" data-action="chk-zoom-view" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
+          '<button type="button" class="std-print-btn std-print-btn-p2" data-action="std-print" aria-label="' + attr(biText("std.printP2")) + '" title="' + attr(K("std.printP2")) + '"><span class="printer-tile">' + PRINTER_ICON_SVG + '</span><span class="txt">' + bi("std.printP2") + '</span></button>' +
         '</div>' +
         '<div class="chk-ym-bar no-print" role="group" aria-label="' + attr(biText("cs.ymTitle")) + '">' +
           '<span class="chk-ym-bar-label">' + bi("cs.ymTitle") + '</span>' + checkYMSelectHtml(st.id, "view") +
         '</div>' +
-        '<div class="print-sheet chk-print" id="print-sheet" tabindex="0" aria-label="' + attr(biText("cs.title")) + '"><div class="chk-scroll" id="chk-scroll">' +
+        '<div class="print-sheet chk-print" id="print-sheet" role="button" tabindex="0" aria-label="' + attr(biText("cs.title") + " — " + biText("std.zoomAria")) + '"><div class="chk-scroll" id="chk-scroll">' +
           '<div class="chk-stage" id="chk-stage"><div class="chk-sheet" id="chk-sheet" style="--chk-zoom:' + scale + '">' + ctx.html + '</div></div>' +
         '</div></div>' +
         '<p class="std-note no-print">' + bi("std.note") + '</p>' +
       '</section></main>';
     fitCheckSheets();
     bindCheckYMSelects(app);
+    var chkSheetEl = $("#print-sheet");
+    if (chkSheetEl && chkSheetEl.addEventListener) {
+      chkSheetEl.addEventListener("click", function () { openChkZoom(); });
+      chkSheetEl.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openChkZoom(); } });
+    }
   }
 
   /* Effective 체크시트 model — exactly what Page 2 prints for this item on
@@ -6158,7 +6360,7 @@
     var f = checkFormFieldsHtml(model);
     var ym = model.ym;
     app.innerHTML = '<main class="page">' +
-      '<div class="detail-top"><button type="button" class="btn-back" data-action="chk-edit-back">← ' + bi("ed.cancel") + '</button></div>' +
+      '<div class="detail-top"><button type="button" class="btn-back" data-action="chk-edit-back">← ' + bi("ed.cancel") + '</button><span class="spacer"></span>' + refreshBtnHtml() + '</div>' +
       '<section class="form-card chk-edit-card chk-form">' +
         '<h2>' + bi("cs.title") + ' <span class="mono" style="font-size:16px">' + esc(item.code) + '</span></h2>' +
         (clean(item.name) ? '<p class="form-sub">' + esc(clean(item.name)) + '</p>' : '') +
@@ -6284,7 +6486,7 @@
 
     var html = '<main class="page dc-new-page">' +
       '<header class="dc-hero">' +
-        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="custom-cancel">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="custom-cancel">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + refreshBtnHtml() + langPillHtml(true) + '</div>' +
         '<h1>' + bi("ni.title") + '</h1>' +
         '<p class="dc-hero-sub">' + bi("ni.sub") + '</p>' +
       '</header>' + tabsHtml +
@@ -6656,12 +6858,16 @@
       case "custom-cancel": state.view = "dataCenter"; state.dc.pane = "items"; render(); window.scrollTo(0, 0); break;
       case "std-back": backFromStandard(); break;
       case "std-print":
-        if (state.view === "checkSheet") recordAccessLog("print_p2", { code: currentPrintCode(), which: "p2" });
-        window.print();
+        pullBeforePrint(function () {
+          if (state.view === "checkSheet") recordAccessLog("print_p2", { code: currentPrintCode(), which: "p2" });
+          window.print();
+        });
         break;
+      case "refresh-now": doRefreshNow(); break;
       case "std-print-p1": printSplitSheet("p1"); break;
       case "std-print-p2": printSplitSheet("p2"); break;
       case "std-zoom": openStdZoom(); break;
+      case "chk-zoom-view": openChkZoom(); break;
       case "std-toggle-original": state.standard.showOriginal = !state.standard.showOriginal; updateStdPreview(); break;
       case "toggle-grid-cols":
         state.detail.showAllCols = !state.detail.showAllCols;
@@ -7311,10 +7517,15 @@
     saveCheckEdits: saveCheckEdits,
     buildCustomCheckPatch: buildCustomCheckPatch,
     printSplitSheet: printSplitSheet,
+    refreshNow: doRefreshNow,
+    refreshSheetDom: refreshSheetDom,
+    hasUnsavedInputs: hasUnsavedInputs,
+    refreshBtnHtml: refreshBtnHtml,
     stdZoom: function () { return { inline: state.stdZoom.inline, overlay: state.stdZoom.overlay }; },
     setStdZoom: setStdZoom,
     stepStdZoom: stepStdZoom,
     openStdZoom: openStdZoom,
+    openChkZoom: openChkZoom,
     closeZoom: closeZoom,
     getLang: langCode,
     setLang: pickLang,
