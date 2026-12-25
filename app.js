@@ -112,6 +112,44 @@
     if (saved && PACKS[saved]) uiLang = saved; /* read only — never written on page load */
   })();
 
+  /* ── Owner-only UI Label Editor (#11583) — override store ──────────
+     Only the Owner (Master PIN) can edit these. Overrides live in
+     localStorage `label_patch:ko` as { "<i18n key>": "<custom text>" } —
+     the prefix is in BACKUP_PREFIXES, so backup files and Firebase live
+     sync carry it to every phone & PC. An empty value (or the default) is
+     never stored, so clearing a box always restores the original label. */
+  var LABEL_PATCH_KEY = "label_patch:ko";
+  var LABEL_PATCH = {};
+  /* Each group: i18n keys that may be renamed (in the order Shakil sees them). */
+  var LABEL_GROUPS = [
+    { id: "tabs", titleKey: "lbl.gTabs", items: ["ed.tabBasic", "ed.tabP1", "ed.tabP2"] },
+    { id: "basic", titleKey: "lbl.gBasic", items: ["cs.formMeta", "ed.code", "ed.name", "ed.car", "ed.rubber", "ed.cv", "ed.client", "ed.note"] },
+    { id: "buttons", titleKey: "lbl.gButtons", items: ["ed.previewBtn", "std.printP1", "std.printP2"] }
+  ];
+  var LABEL_KEYS = [];
+  LABEL_GROUPS.forEach(function (g) { g.items.forEach(function (k) { LABEL_KEYS.push(k); }); });
+
+  function labelDefaultText(key) { return packOf("ko")[key] || ""; }
+  function labelOverride(key) {
+    var v = LABEL_PATCH[key];
+    return (typeof v === "string" && v.trim()) ? v : null;
+  }
+  function labelPatchLoad() {
+    var out = {};
+    var raw = lsGetJSON(LABEL_PATCH_KEY);
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      Object.keys(raw).forEach(function (k) {
+        if (LABEL_KEYS.indexOf(k) < 0) return;
+        var v = raw[k];
+        if (typeof v !== "string") return;
+        v = v.trim();
+        if (v && v !== labelDefaultText(k)) out[k] = v;
+      });
+    }
+    LABEL_PATCH = out;
+    return out;
+  }
+
   function langCode() { return uiLang; }
   function packOf(code) { return PACKS[code] || {}; }
   function fmtParams(text, params) {
@@ -119,9 +157,17 @@
     if (!params) return s;
     return s.replace(/\{(\w+)\}/g, function (m, k) { return params[k] != null ? String(params[k]) : m; });
   }
-  function K(key, params) { return fmtParams(packOf("ko")[key] || "", params); }
+  /* One tiny override check in the lookup itself: a custom label shows
+     everywhere the key is rendered (headings, fields, buttons, aria labels);
+     without an override it is the original pack text. */
+  function K(key, params) {
+    var ov = labelOverride(key);
+    return fmtParams(ov != null ? ov : (packOf("ko")[key] || ""), params);
+  }
   function L(key, params) {
     if (uiLang === "ko") return "";
+    var ov = labelOverride(key);
+    if (ov != null) return fmtParams(ov, params); /* custom text shows in every language */
     var v = packOf(uiLang)[key];
     return fmtParams(v == null ? "" : v, params);
   }
@@ -641,6 +687,24 @@
       '<section class="auth-card" id="auth-card">' + innerHtml + '</section>' +
       authCreditHtml() +
     '</main>';
+    /* #11763 (IMG_8182) — Enter inside the PIN boxes submits, like tapping 열기 */
+    bindEnterKey($("#dc-pin"), handleAuthUnlock);
+    bindEnterKey($("#setup-master"), handleAuthSetup);
+    bindEnterKey($("#setup-master2"), handleAuthSetup);
+    bindEnterKey($("#setup-edit"), handleAuthSetup);
+    bindEnterKey($("#setup-edit2"), handleAuthSetup);
+  }
+  /* Enter / NumpadEnter → run fn (ignore IME composition; no form double-submit). */
+  function bindEnterKey(el, fn) {
+    if (!el || !el.addEventListener) return;
+    el.addEventListener("keydown", function (e) {
+      if (!e) return;
+      if (e.key !== "Enter" && e.keyCode !== 13) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      fn(e);
+    });
   }
   function renderAuthLoading() {
     renderAuthShell('<div class="auth-loading"><span class="auth-spinner" aria-hidden="true"></span><p>' + bi("auth.checking") + '</p></div>');
@@ -831,6 +895,145 @@
     '</section>';
   }
 
+  /* ── OWNER-ONLY UI LABEL EDITOR (#11583) ────────────────────────
+     Lives in Data Center → 백업 · 관리 and is rendered ONLY while the Owner
+     (Master PIN) is unlocked (authIsOwner()) — Public & Editor never see it.
+     Renames the core Korean tabs, basic-info card heading & fields and the
+     sheet buttons; every keystroke updates the live preview. "문구 저장"
+     writes label_patch:ko (synced live); "기본값 복원" clears every override
+     after a confirmation modal. */
+  function labelPreviewText(key) {
+    var ov = labelOverride(key);
+    return ov != null ? ov : labelDefaultText(key);
+  }
+  function labelPreviewCardHtml() {
+    var pv = function (key, cls) {
+      return '<span class="' + cls + '" data-pv="' + attr(key) + '">' + esc(labelPreviewText(key)) + '</span>';
+    };
+    var fieldHtml = function (key) {
+      return '<div class="lbl-pv-field"><span class="lbl-pv-l">' + pv(key, "lbl-pv-t") + '</span><span class="lbl-pv-bar" aria-hidden="true"></span></div>';
+    };
+    var fields1 = ["ed.code", "ed.name", "ed.car", "ed.rubber", "ed.cv", "ed.client"].map(fieldHtml).join("");
+    return '<div class="lbl-pv" aria-hidden="true">' +
+      '<div class="lbl-pv-tabs">' + pv("ed.tabBasic", "lbl-pv-tab is-on") + pv("ed.tabP1", "lbl-pv-tab") + pv("ed.tabP2", "lbl-pv-tab") + '</div>' +
+      '<div class="lbl-pv-quick"><span class="lbl-pv-preview-btn"><span aria-hidden="true">▤</span> ' + pv("ed.previewBtn", "lbl-pv-t") + '</span></div>' +
+      '<div class="lbl-pv-card">' + pv("cs.formMeta", "lbl-pv-card-h") +
+        '<div class="lbl-pv-grid">' + fields1 + '</div>' +
+        '<div class="lbl-pv-field is-wide"><span class="lbl-pv-l">' + pv("ed.note", "lbl-pv-t") + '</span><span class="lbl-pv-bar is-tall" aria-hidden="true"></span></div>' +
+      '</div>' +
+      '<div class="lbl-pv-prints"><span class="lbl-pv-print">' + pv("std.printP1", "lbl-pv-t") + '</span><span class="lbl-pv-print">' + pv("std.printP2", "lbl-pv-t") + '</span></div>' +
+    '</div>';
+  }
+  function renderOwnerLabelsHtml() {
+    var open = !!state.dc.labelsOpen;
+    var groupsHtml = LABEL_GROUPS.map(function (g) {
+      var rows = g.items.map(function (key) {
+        var def = labelDefaultText(key);
+        var cur = labelOverride(key);
+        var val = cur != null ? cur : "";
+        var changed = cur != null;
+        return '<div class="lbl-row' + (changed ? " is-changed" : "") + '" data-lbl-row="' + attr(key) + '">' +
+          '<label class="lbl-row-main"><span class="lbl-row-name"><span>' + esc(def) + '</span><span class="lbl-changed" aria-hidden="true">●</span></span>' +
+          '<input class="input lbl-input" type="text" maxlength="40" data-label-key="' + attr(key) + '" value="' + attr(val) + '" placeholder="' + attr(def) + '" aria-label="' + attr(biText("lbl.inputAria", { v: def })) + '" autocomplete="off" spellcheck="false"></label>' +
+          '<button type="button" class="lbl-row-reset" data-action="label-field-reset" data-label-key="' + attr(key) + '" aria-label="' + attr(biText("lbl.rowReset") + " — " + def) + '" title="' + attr(biText("lbl.rowReset")) + '"' + (changed ? "" : " disabled") + '>↺</button>' +
+        '</div>';
+      }).join("");
+      return '<div class="lbl-group" data-lbl-group="' + attr(g.id) + '"><h4 class="owner-subhead">' + bi(g.titleKey) + '</h4>' + rows + '</div>';
+    }).join("");
+    return '<section class="dc-tool-card owner-labels-card" id="owner-labels-card">' +
+      '<div class="owner-log-head"><div class="dc-tool-main"><h3>✏️ ' + bi("lbl.title") + '</h3><p>' + bi("lbl.desc") + '</p></div>' +
+      '<button type="button" class="btn btn-ghost dc-tool-btn log-refresh-btn lbl-toggle" data-action="labels-toggle" aria-expanded="' + (open ? "true" : "false") + '" aria-controls="lbl-editor">' + (open ? "▴ " : "▾ ") + bi(open ? "lbl.close" : "lbl.open") + '</button></div>' +
+      '<div class="lbl-editor" id="lbl-editor"' + (open ? "" : " hidden") + '>' +
+        '<p class="lbl-pv-cap">' + bi("lbl.preview") + '</p>' +
+        labelPreviewCardHtml() +
+        '<div class="lbl-groups">' + groupsHtml + '</div>' +
+        '<p class="form-hint lbl-hint">' + bi("lbl.hint") + '</p>' +
+        '<p class="lbl-msg' + (state.dc.labelErr ? " is-err" : "") + '" id="lbl-msg" role="status"' + (state.dc.labelMsg ? "" : " hidden") + '>' + esc(state.dc.labelMsg || "") + '</p>' +
+        '<div class="lbl-actions">' +
+          '<button type="button" class="btn btn-gold dc-tool-btn" data-action="labels-save">✓ ' + bi("lbl.save") + '</button>' +
+          '<button type="button" class="btn btn-ghost dc-tool-btn" data-action="labels-reset">↺ ' + bi("lbl.reset") + '</button>' +
+        '</div>' +
+      '</div>' +
+    '</section>';
+  }
+  /* Live preview: mirror every label input into the preview card. */
+  function labelPreviewRefresh() {
+    var vals = {};
+    $$(".lbl-input[data-label-key]").forEach(function (inp) {
+      var k = inp.getAttribute("data-label-key");
+      var v = String(inp.value == null ? "" : inp.value).trim();
+      vals[k] = v || labelDefaultText(k);
+    });
+    $$("#lbl-editor [data-pv]").forEach(function (el) {
+      var k = el.getAttribute("data-pv");
+      if (Object.prototype.hasOwnProperty.call(vals, k)) el.textContent = vals[k];
+    });
+  }
+  function labelRowSync(inp) {
+    if (!inp || !inp.getAttribute) return;
+    var key = inp.getAttribute("data-label-key");
+    var v = String(inp.value == null ? "" : inp.value).trim();
+    var changed = !!v && v !== labelDefaultText(key);
+    var row = inp.closest ? inp.closest(".lbl-row") : null;
+    if (row && row.classList) { if (changed) row.classList.add("is-changed"); else row.classList.remove("is-changed"); }
+    var btn = row && row.querySelector ? row.querySelector(".lbl-row-reset") : null;
+    if (btn) btn.disabled = !changed;
+  }
+  function labelDraftFromDom() {
+    var out = {};
+    $$(".lbl-input[data-label-key]").forEach(function (inp) {
+      var key = inp.getAttribute("data-label-key");
+      if (LABEL_KEYS.indexOf(key) < 0) return;
+      var v = String(inp.value == null ? "" : inp.value).trim().slice(0, 40);
+      if (!v || v === labelDefaultText(key)) return; /* empty / same as default → original label */
+      out[key] = v;
+    });
+    return out;
+  }
+  /* Keep only real, known, non-default label overrides, write label_patch:ko
+     (or remove it when nothing is left) and refresh the in-memory store. */
+  function labelPatchWrite(patch) {
+    var out = {};
+    Object.keys(patch || {}).forEach(function (k) {
+      if (LABEL_KEYS.indexOf(k) < 0) return;
+      var v = typeof patch[k] === "string" ? patch[k].trim().slice(0, 40) : "";
+      if (!v || v === labelDefaultText(k)) return;
+      out[k] = v;
+    });
+    if (Object.keys(out).length) lsSetJSON(LABEL_PATCH_KEY, out);
+    else lsRemove(LABEL_PATCH_KEY);
+    labelPatchLoad();
+    return out;
+  }
+  function saveLabelEdits() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return false; }
+    labelPatchWrite(labelDraftFromDom());
+    state.dc.labelMsg = biText("lbl.saved");
+    state.dc.labelErr = false;
+    renderDataCenter();
+    toast(biText("lbl.saved"));
+    return true;
+  }
+  function resetAllLabels() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return false; }
+    lsRemove(LABEL_PATCH_KEY);
+    labelPatchLoad();
+    state.dc.labelMsg = biText("lbl.resetDone");
+    state.dc.labelErr = false;
+    renderDataCenter();
+    toast(biText("lbl.resetDone"));
+    return true;
+  }
+  function resetOneLabel(key) {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var target = null;
+    $$(".lbl-input[data-label-key]").forEach(function (x) { if (x.getAttribute("data-label-key") === key) target = x; });
+    if (!target) return;
+    target.value = "";
+    labelPreviewRefresh();
+    labelRowSync(target);
+  }
+
   /* ── runtime data ─────────────────────────────────────────────── */
   var ITEMS = [];
   var ITEM_BY_ID = new Map();
@@ -864,6 +1067,7 @@
   }
 
   function reloadData() {
+    labelPatchLoad(); /* Owner label overrides (label_patch:ko) — #11583 */
     var map = new Map();
     (SEED.items || []).forEach(function (s) { map.set(Number(s.id), normalizeItem(s)); });
     lsKeysWithPrefix("user_items:").forEach(function (key) {
@@ -2045,7 +2249,7 @@
     detail: { id: null, machine: 0, mold: null, note: "", query: "", showAllCols: true, fromChoices: false, psOpen: false },
     standard: { id: null, showOriginal: false, machine: 0 },
     stdZoom: { inline: 1, overlay: 1 },
-    dc: { pane: "items", side: "standard", query: "", visible: 60, savedMsg: "", logFilter: "all" },
+    dc: { pane: "items", side: "standard", query: "", visible: 60, savedMsg: "", logFilter: "all", labelsOpen: false, labelMsg: "", labelErr: false },
     editItem: { id: null, returnTo: "dataCenter", returnMachine: 0, returnMold: null, tab: "basic", draft: null, savedMsg: false },
     editStandard: { id: null, returnTo: "dataCenter" },
     checkSheet: { id: null, from: "detail" },
@@ -2099,6 +2303,8 @@
     state.dc.visible = 60;
     state.dc.savedMsg = "";
     state.dc.logFilter = "all";
+    state.dc.labelMsg = "";
+    state.dc.labelErr = false;
     AUTH.gateError = "";
     AUTH.setupError = "";
     closeZoom();
@@ -2311,7 +2517,15 @@
     });
     homeEls.input.addEventListener("focus", function () { if (h.query.trim().length >= 2) { h.suggOpen = true; updateSuggestions(); } });
     homeEls.input.addEventListener("blur", function () { setTimeout(function () { h.suggOpen = false; updateSuggestions(); }, 160); });
-    homeEls.input.addEventListener("keydown", function (e) { if (e.key === "Escape") { h.suggOpen = false; updateSuggestions(); } });
+    homeEls.input.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") { h.suggOpen = false; updateSuggestions(); return; }
+      /* #11763 (IMG_8181) — Enter / NumpadEnter in the search box = tap 검색 */
+      if ((e.key === "Enter" || e.keyCode === 13) && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        h.suggOpen = false; updateSuggestions();
+        submitHomeSearch();
+      }
+    });
     homeEls.sugg.addEventListener("mousedown", function (e) { e.preventDefault(); });
     homeEls.sugg.addEventListener("click", function (e) {
       var btn = e.target.closest ? e.target.closest(".suggestion") : null;
@@ -2328,6 +2542,39 @@
     });
 
     updateHomeUI();
+  }
+
+  /* #11763 (IMG_8181) — desktop Enter anywhere on Home = tap 검색.
+     Works after clicking a 71–90호기 tile (focus sits on that tile) or when
+     nothing is focused. Never fires mid-intro, inside a modal / zoom / lang
+     sheet / suggestion dropdown / step-2 results panel, and leaves every
+     other control's own Enter behaviour (links, header buttons, selects) intact. */
+  function onHomeEnterKey(e) {
+    if (!e || state.view !== "home") return;
+    if (e.key !== "Enter" && e.keyCode !== 13) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.defaultPrevented) return;
+    var root = document.documentElement;
+    if (root && root.classList && root.classList.contains("intro-lock")) return; /* intro splash owns Enter */
+    var mr = $("#modal-root"), zr = $("#zoom-root");
+    if ((mr && mr.innerHTML && mr.innerHTML.trim()) || (zr && zr.innerHTML && zr.innerHTML.trim())) return;
+    if ($("#lang-backdrop")) return;
+    var t = e.target;
+    if (homeEls && t === homeEls.input) return; /* the search box handles its own Enter */
+    var tag = t && t.tagName ? String(t.tagName).toUpperCase() : "";
+    if (tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+    if (t && t.closest) {
+      if (t.closest("#search-results, #suggestions, #modal-root, #zoom-root, [role='dialog'], [role='listbox']")) return;
+      var ctl = t.closest("button, a[href], [role='button']");
+      if (ctl) {
+        var isMachineTile = !!(ctl.classList && ctl.classList.contains("machine-btn"));
+        var isSearchBtn = ctl.id === "search-submit";
+        if (!isMachineTile && !isSearchBtn) return; /* keep native Enter for other controls */
+      }
+    }
+    e.preventDefault();
+    if (state.home.suggOpen) { state.home.suggOpen = false; updateSuggestions(); }
+    submitHomeSearch();
   }
 
   function updateSuggestions() {
@@ -3845,7 +4092,7 @@
       var logCardHtml = authIsOwner() ? renderOwnerLogCardHtml() : "";
       var ownerTailHtml = "";
       if (authIsOwner()) {
-        ownerTailHtml = renderOwnerSettingsHtml() +
+        ownerTailHtml = renderOwnerLabelsHtml() + renderOwnerSettingsHtml() +
           '<div class="dc-tool-card dc-tool-danger"><div class="dc-tool-main"><h3>' + bi("dc.resetAll") + '</h3><p>' + bi("dc.resetAllDesc") + '</p></div>' +
           '<button type="button" class="btn btn-danger dc-tool-btn" data-action="reset-all-edits">' + bi("dc.resetAll") + '</button></div>';
       }
@@ -3883,6 +4130,23 @@
         importInput.value = "";
       });
     }
+    /* Owner label editor: live preview on every keystroke (#11583) */
+    var lblEditor = $("#lbl-editor");
+    if (lblEditor && lblEditor.addEventListener) {
+      lblEditor.addEventListener("input", function (e) {
+        var t = e && e.target;
+        if (t && t.getAttribute && t.getAttribute("data-label-key")) {
+          labelPreviewRefresh();
+          labelRowSync(t);
+        }
+      });
+    }
+    /* #11763 — Enter in the owner PIN / device-name boxes runs its own button */
+    bindEnterKey($("#owner-edit-pin"), function () { handlePinChange("edit"); });
+    bindEnterKey($("#owner-edit-pin2"), function () { handlePinChange("edit"); });
+    bindEnterKey($("#owner-master-pin"), function () { handlePinChange("master"); });
+    bindEnterKey($("#owner-master-pin2"), function () { handlePinChange("master"); });
+    bindEnterKey($("#owner-device-name"), handleSaveDeviceName);
     if (pane === "items") renderDcList();
   }
 
@@ -3936,7 +4200,7 @@
   }
 
   /* ── backup export / import ───────────────────────────────────── */
-  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:"];
+  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:", "label_patch:"];
 
   function exportBackup() {
     if (!authIsUnlocked()) { openDataCenter(); return; }
@@ -6348,6 +6612,31 @@
           onConfirm: clearOwnerLogs
         });
         break;
+      /* Owner-only UI Label Editor (#11583) — exists only under the Master PIN */
+      case "labels-toggle":
+        if (!authIsOwner()) { toast(biText("auth.ownerOnly")); break; }
+        (function () {
+          var wasOpen = actionEl.getAttribute("aria-expanded") === "true";
+          var box = $("#lbl-editor");
+          state.dc.labelsOpen = !wasOpen;
+          if (box) box.hidden = wasOpen;
+          actionEl.setAttribute("aria-expanded", wasOpen ? "false" : "true");
+          actionEl.innerHTML = (wasOpen ? "▾ " : "▴ ") + bi(wasOpen ? "lbl.open" : "lbl.close");
+        })();
+        break;
+      case "labels-save": saveLabelEdits(); break;
+      case "labels-reset":
+        if (!authIsOwner()) { toast(biText("auth.ownerOnly")); break; }
+        if (!Object.keys(LABEL_PATCH).length) { toast(biText("lbl.resetNone")); break; }
+        openModal({
+          titleHtml: bi("lbl.reset"),
+          bodyHtml: bi("lbl.resetBody"),
+          confirmLabel: biText("lbl.resetYes"),
+          cancelLabel: biText("dc.importCancel"),
+          onConfirm: resetAllLabels
+        });
+        break;
+      case "label-field-reset": resetOneLabel(actionEl.getAttribute("data-label-key") || ""); break;
       case "back-detail": backFromDetail(); break;
       case "home": goHome(); break;
       case "edit-item": openItemEditor(state.detail.id, "detail"); break;
@@ -6504,10 +6793,13 @@
     }
   }
 
-  /* 2026-12-25 #9884/#10027/#10060/#10090/#10169/#10211 — startup splash with the user's OWN
-     SHINSUNG intro (736×414, 3.0s, 16:9, Gemini sparkle removed with ffmpeg
-     delogo so 100% of the original framing stays intact).
-     The animated WebP (intro.webp — 736×414, 15 fps, 45 frames, 3.0 s, 527 KB, plays
+  /* 2026-12-26 #11632/#11649/#11661/#11702/#11714 — startup splash with the user's OWN
+     SHINSUNG intro REPLACED by the new 1280×720 clip: segment 5.5s–10.0s =
+     exact 4.5s (opening "backwards hands" scene skipped; isometric cube + orange
+     pieces → glowing 3D S + SHINSUNG reveal + full ending linger; Gemini sparkle
+     removed with ffmpeg delogo=x=1120:y=568:w=90:h=86 so 100% of the original
+     framing stays intact and laptop/desktop stays razor-sharp — no downscale).
+     The animated WebP (intro.webp — 1280×720 HD, 15 fps, 68 frames, 4.53 s, 1.46 MB, plays
      once) is inlined as a data:image/webp;base64,... URI in data/intro.js
      (window.__SHINSUNG_INTRO_ART__) — the exact same mechanism as
      window.__SHINSUNG_LOGO__ / data/images.js. Pickle's sandboxed iPhone
@@ -6520,14 +6812,13 @@
      the in-memory window.__SHINSUNG_INTRO_DONE__ flag suppresses a replay
      inside the same open (no web storage — it can persist across soft
      reopens; no motion-preference skip — iOS Reduce Motion must not hide
-     it). A 3.0s timer started on img.onload lets the logo finish, a 4.5s hard
+     it). A 4.5s timer started on img.onload lets the logo finish, a 6.0s hard
      cap and img.onerror always close it, and the 0.55s CSS fade reveals Home —
      a dark screen can never trap the user.
-     #10133/#10142/#10211 — STARTUP SOUND (ALWAYS ON by default): the audio track of
-     the user's own intro video, time-stretched with atempo onto the same
-     0.667× timeline as the splash (video 10.03s → 3.00s; atempo 2.0 × 1.671111 =
-     3.3422×), 0.02s fade-in, 0.20s fade-out at 2.80–3.00s, peak −3.1 dBFS, MP3 96 kbps
-     stereo 48 kHz, 36,576 bytes, inlined as data:audio/mpeg;base64,... in data/intro.js
+     #11632/#11714 — STARTUP SOUND (ALWAYS ON by default): the matching 5.5s–10.0s
+     (4.5s) audio track of the same new clip (no time-stretch), gain +5.6 dB,
+     0.02s fade-in, 0.20s fade-out at 4.30–4.50s, peak −3.2 dBFS, MP3 96 kbps
+     stereo 48 kHz, 54,432 bytes, inlined as data:audio/mpeg;base64,... in data/intro.js
      (window.__SHINSUNG_INTRO_AUDIO__). One Audio element (preload="auto",
      muted=false, volume 0.9): play() is attempted the moment the splash opens
      (PC / Android / desktop browsers). When the WebView blocks unmuted autoplay
@@ -6541,8 +6832,8 @@
      scale 1.04, 0.55s) while #app materialises (opacity 0→1, scale .985→1,
      0.55s), so the search screen grows out of the glowing logo with no cut. */
   var INTRO_ART_FALLBACK = "intro.webp";
-  var INTRO_HOLD_MS = 3000;     /* animated WebP = 45 frames x 66.7ms = 3.0s (#10211) */
-  var INTRO_SAFETY_MS = 4500;   /* hard cap: never trap the user on a dark screen */
+  var INTRO_HOLD_MS = 4500;     /* animated WebP = 68 frames = 4.534s (#11714: 5.5s–10.0s) */
+  var INTRO_SAFETY_MS = 6000;   /* hard cap: never trap the user on a dark screen */
   var INTRO_FADE_MS = 600;      /* matches the .intro-splash 0.55s dissolve + 50ms margin (#10181) */
   var INTRO_AUDIO_VOLUME = 0.9; /* #10211 — sound ALWAYS ON by default, loud & clear */
   var introAudioRef = null;     /* last Audio element (debug hook only) */
@@ -6811,6 +7102,8 @@
     if ($("#a4-scroll-overlay")) applyStdZoom("overlay");
     fitCheckSheets();
   });
+  /* #11763 — desktop Enter anywhere on Home = 검색 (search box, machine tiles, page body). */
+  try { if (document.addEventListener) document.addEventListener("keydown", onHomeEnterKey); } catch (eHomeKey) {}
 
   /* Read-only hooks for the offline verification script (no UI effect). */
   window.__AAITTEM_DEBUG__ = {
@@ -6867,6 +7160,14 @@
     openCheckEditor: openCheckEditor,
     openNewCustom: openNewCustom,
     resetAllCustomEdits: resetAllCustomEdits,
+    labelPatchLoad: labelPatchLoad,
+    labelPatchWrite: labelPatchWrite,
+    labelPatch: function () { return Object.assign({}, LABEL_PATCH); },
+    labelKeys: function () { return LABEL_KEYS.slice(); },
+    labelPreviewText: labelPreviewText,
+    saveLabelEdits: saveLabelEdits,
+    resetAllLabels: resetAllLabels,
+    resetOneLabel: resetOneLabel,
     effectiveCheckModel: effectiveCheckModel,
     checkEffective: checkEffective,
     saveItemEditorDraft: saveItemEditorDraft,

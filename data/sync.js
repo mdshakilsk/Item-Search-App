@@ -31,6 +31,11 @@
   var LOG_QUEUE_KEY = "__shinsung_access_log_queue_v1";
   var LOG_CLEAR_PENDING_KEY = "__shinsung_access_logs_clear_pending_v1";
 
+  /* Synced key prefixes come from app.js BACKUP_PREFIXES via start({ prefixes }):
+     item_patch:, std_patch:, cond_patch:, check_patch:, check_ym:,
+     check_machine:, user_items:, inj_ps_patch: — and label_patch: (#11583,
+     the Owner-only 화면 문구 수정 overrides, stored as label_patch:ko).
+     Any key starting with one of these prefixes is pushed/pulled live. */
   var PREFIXES = [];
   var started = false;
   var applying = false;
