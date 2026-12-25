@@ -1724,13 +1724,18 @@ textarea.chk-in.chk-form-in { min-height: 66px; }
 #p2-main td.p2-item { padding: 0 2px; }
 #p2-main td.p2-item .p2-ko { display: block; font-size: .95em; line-height: 1.06; }
 #p2-main td.p2-item .p2-ensub { display: block; font-size: .72em; line-height: 1.02; }
-#p2-main td.p2-spec { font-size: .86em; line-height: 1.02; }
+/* 2026-12-26 #11478: long 규격 text (row 6 마모리,양부족미가류, 과가류 없을것)
+   wraps cleanly at spaces (keep-all) with a safe anywhere fallback, and keeps
+   a 3px breathing gap from the cell border — never clipped on iPhone WebKit. */
+#p2-main td.p2-spec { font-size: .84em; line-height: 1.15; padding: 1px 3px; white-space: normal; overflow-wrap: anywhere; word-break: keep-all; }
 #p2-main td.p2-method { font-size: .82em; }
 #p2-main td.p2-cycle { font-size: .84em; }
 #p2-main td.p2-sub { font-size: .74em; padding: 0; }
 #p2-main tr.p2-extra td.p2-group { font-size: .74em; }
 #p2-main td.p2-check-label { font-size: .9em; font-weight: 500; }
-#p2-main td.p2-check-note { font-size: .72em; font-weight: 600; line-height: 1.1; text-align: left; padding: 0 3px; }
+/* 2026-12-26 #11478: CHECK 기호 note — 3 lines neatly left-aligned inside the
+   cell with inner padding, never touching the left/bottom border. */
+#p2-main td.p2-check-note { font-size: .68em; font-weight: 600; line-height: 1.22; text-align: left; padding: 2px 4px 2px 5px; white-space: normal; overflow-wrap: anywhere; word-break: keep-all; }
 #p2-main td.p2-check-hwrap .v-stack { font-size: .9em; line-height: 1.25; }
 #p2-main td.p2-check-who { font-size: .76em; font-weight: 500; }
 

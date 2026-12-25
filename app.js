@@ -2687,7 +2687,9 @@
       var row0 = grid[r0] || [];
       if (row0.some(function (cell) { var c = clean(cell); return c.replace(/\s+/g, "") === "구분" || c.indexOf("업체표준") >= 0; })) { headerIdx = r0; break; }
     }
-    var headerItems = extractHeaderItems(grid);
+    /* 2026-12-26 #11532 (IMG_8175): the raw header summary box (품 번/품명/
+       내철 외철 중철 …) above 내 호기만 보기 / 압력·속도 is no longer rendered in
+       전체 표 보기. The sheet header data stays untouched in data/seed.js. */
     var machinesInGrid = [];
     var firstMachineCol = -1;
     if (headerIdx >= 0) {
@@ -2701,14 +2703,6 @@
     var cols = wantedCols.filter(function (c) { return bodyRows.some(function (row) { return clean(row[c] || ""); }); });
 
     var html = '';
-    if (headerItems.length) {
-      html += '<div class="header-chip-panel">' + headerItems.map(function (item) {
-        if (item.label) {
-          return '<span class="hc"><span class="hcl">' + esc(item.label) + '</span> <span class="hcv">' + highlightHtml(item.value || "—", query) + '</span></span>';
-        }
-        return '<span class="hcw">' + highlightHtml(item.value, query) + '</span>';
-      }).join("") + '</div>';
-    }
     if (focusCols) {
       var msg = showAllCols
         ? (machinesInGrid.length > 1 ? bi("detail.gridAllRange", { range: Math.min.apply(null, machinesInGrid) + "–" + Math.max.apply(null, machinesInGrid) }) : bi("detail.gridAll"))
@@ -2833,14 +2827,9 @@
     }
     var item = full.item;
     var highlightMachine = d.machine;
-    var headerExtras = extractHeaderItems(full.grid).filter(function (h) {
-      if (h.label && !h.value) return false;
-      var label = h.label.replace(/[\s:]+/g, "");
-      if (["품번", "품명", "고무", "C/V", "차종", "거래처"].indexOf(label) >= 0) return false;
-      var norm = function (s) { return clean(s).replace(/\s+/g, "").toLowerCase(); };
-      var shown = new Set([item.code, item.name, item.rubber, item.cv, item.car, item.client].map(norm).filter(Boolean));
-      return !shown.has(norm(h.value));
-    });
+    /* 2026-12-26 #11532 (IMG_8174): the "시트의 기타 정보" raw-header chip box
+       (내철/외철/중철/작업조건관리표/…) is no longer rendered on Detail. The
+       original sheet data stays untouched in data/seed.js. */
 
     var badge;
     if (item.isUserAdded) badge = bi("home.userAdded");
@@ -2867,9 +2856,6 @@
             return '<div class="big-box"><p class="k">' + bi(f.k) + '</p><p class="v' + (f.mono ? " mono" : "") + '">' + esc(f.v) + '</p></div>';
           }).join("") +
         '</div>' +
-        (headerExtras.length ? '<div class="header-extras"><p class="header-extras-title">' + bi("detail.extrasTitle") + '</p><div class="chip-list">' + headerExtras.map(function (h) {
-          return '<span class="info-chip">' + (h.label ? '<span class="cl">' + esc(h.label) + '</span> <span class="cv">' + esc(h.value) + '</span>' : '<span class="cv">' + esc(h.value) + '</span>') + '</span>';
-        }).join("") + '</div></div>' : '') +
       '</div>' +
       '<div class="detail-body">' +
         (highlightMachine > 0 ? (function () {
@@ -5611,15 +5597,19 @@
       blocksToRender.forEach(function (b) { total += b.rows.length; });
       var first = true;
       blocksToRender.forEach(function (b) {
-        var isStd = !!b.sub;
+        /* 2026-12-26 #11478: the 6 standard 점검항목 blocks are recognised by
+           their Korean label (b.ko). b.sub is empty whenever 한국어 is the
+           selected language (and always for row 6 외관검사), so checking
+           b.sub blanked every 점검항목 under uiLang === "ko". */
+        var isStd = !!b.ko;
         b.rows.forEach(function (rr, idx) {
           var tr = '<tr class="p2-r" style="height:' + p2RowH(subPct) + '">';
           if (first) tr += '<td rowspan="' + total + '" class="p2-group">' + vStack(label) + '</td>';
           first = false;
           if (idx === 0) {
             tr += '<td rowspan="' + b.rows.length + '" class="p2-no">' + esc(b.num) + '</td>';
-            if (isStd) tr += '<td rowspan="' + b.rows.length + '" class="p2-item"><span class="p2-ko">' + esc(b.ko) + '</span>' + (b.sub ? '<span class="p2-ensub" lang="' + attr(uiLang) + '" dir="auto">' + esc(b.sub) + '</span>' : '') + '</td>';
-            else tr += '<td rowspan="' + b.rows.length + '" class="p2-item"><span class="p2-ko">' + esc(b.label) + '</span></td>';
+            if (isStd) tr += '<td rowspan="' + b.rows.length + '" class="p2-item"><span class="p2-ko">' + esc(b.ko || b.label || "") + '</span>' + (b.sub ? '<span class="p2-ensub" lang="' + attr(uiLang) + '" dir="auto">' + esc(b.sub) + '</span>' : '') + '</td>';
+            else tr += '<td rowspan="' + b.rows.length + '" class="p2-item"><span class="p2-ko">' + esc(b.label || b.ko || "") + '</span></td>';
             tr += '<td rowspan="' + b.rows.length + '" class="p2-spec">' + esc(b.spec || "") + '</td>';
             tr += '<td rowspan="' + b.rows.length + '" class="p2-method">' + esc(b.method || "") + '</td>';
             tr += '<td rowspan="' + b.rows.length + '" class="p2-cycle">' + esc(b.cycle || "") + '</td>';

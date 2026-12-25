@@ -4,7 +4,7 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v5"; /* #11380/#11391/#11402 — uniform SHAKIL credit line (11px, one font, one color) */
+var CACHE_NAME = "shinsung-pwa-v6"; /* #11478 — 한국어 체크시트 점검항목 6개 복구 + 규격/CHECK 기호 줄바꿈 정리 */
 var PRECACHE = [
   "./",
   "index.html",
