@@ -269,6 +269,568 @@
     return out;
   }
 
+  /* ═══════════════════════════════════════════════════════════════
+     ACCESS CONTROL — 3-tier PIN gate + owner-only access log (#11198)
+     • Public: search / detail / zoom / print — zero PIN.
+     • Editor PIN (4 digits): Data Center editing + backup files.
+     • Master PIN (4–8 digits): everything + access log / PINs / reset.
+     PINs are stored ONLY as salted SHA-256 hashes; no plaintext PIN is
+     ever written to localStorage, Firebase or the page source.
+     ═══════════════════════════════════════════════════════════════ */
+  var AUTH_CFG_KEY = "__shinsung_auth_config_v1";
+  var DEVICE_NAME_KEY = "__shinsung_device_name_v1";
+  var AUTH = {
+    config: null,
+    checking: false,
+    resolved: false,
+    sessionRole: null,
+    gateError: "",
+    setupError: "",
+    setupBusy: false,
+    unlockBusy: false,
+    resolveToken: 0
+  };
+  var LOG_UI = { entries: [], loading: false, loaded: false };
+
+  function authConfigValid(c) {
+    return !!(c && typeof c === "object" &&
+      typeof c.salt === "string" && c.salt.length >= 8 &&
+      typeof c.masterHash === "string" && c.masterHash.length === 64 &&
+      typeof c.editHash === "string" && c.editHash.length === 64 &&
+      isFinite(Number(c.updatedAt)) && Number(c.updatedAt) > 0);
+  }
+  function authReadLocal() {
+    var raw = lsGetRaw(AUTH_CFG_KEY);
+    if (!raw) return null;
+    try {
+      var c = JSON.parse(raw);
+      if (!authConfigValid(c)) return null;
+      return { salt: c.salt, masterHash: c.masterHash, editHash: c.editHash, updatedAt: Number(c.updatedAt) };
+    } catch (e) { return null; }
+  }
+  function authWriteLocal(cfg) {
+    if (!authConfigValid(cfg)) return false;
+    var cleanCfg = { salt: cfg.salt, masterHash: cfg.masterHash, editHash: cfg.editHash, updatedAt: Number(cfg.updatedAt) };
+    try { window.localStorage.setItem(AUTH_CFG_KEY, JSON.stringify(cleanCfg)); return true; } catch (e) { return false; }
+  }
+  function authIsOwner() { return AUTH.sessionRole === "owner"; }
+  function authIsUnlocked() { return AUTH.sessionRole === "editor" || AUTH.sessionRole === "owner"; }
+  function authTimingSafeEqual(a, b) {
+    a = String(a == null ? "" : a);
+    b = String(b == null ? "" : b);
+    if (a.length !== b.length) return false;
+    var d = 0;
+    for (var i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return d === 0;
+  }
+
+  /* ── pure-JS SHA-256 (fallback when crypto.subtle is unavailable) ── */
+  var SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+  function sha256Rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
+  function sha256Hex(input) {
+    var str = String(input == null ? "" : input);
+    var bytes = [];
+    for (var ci = 0; ci < str.length; ci++) {
+      var code = str.charCodeAt(ci);
+      if (code < 0x80) bytes.push(code);
+      else if (code < 0x800) { bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63)); }
+      else if (code < 0xd800 || code > 0xdfff) { bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63)); }
+      else {
+        var code2 = str.charCodeAt(++ci);
+        var cp = 0x10000 + (((code & 0x3ff) << 10) | (code2 & 0x3ff));
+        bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+      }
+    }
+    var bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    var hi = Math.floor(bitLen / 0x100000000);
+    var lo = bitLen >>> 0;
+    bytes.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255);
+    bytes.push((lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
+    var h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var w = new Array(64);
+    for (var off = 0; off < bytes.length; off += 64) {
+      for (var i = 0; i < 16; i++) {
+        var j = off + i * 4;
+        w[i] = ((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>> 0;
+      }
+      for (var i2 = 16; i2 < 64; i2++) {
+        var s0 = sha256Rotr(w[i2 - 15], 7) ^ sha256Rotr(w[i2 - 15], 18) ^ (w[i2 - 15] >>> 3);
+        var s1 = sha256Rotr(w[i2 - 2], 17) ^ sha256Rotr(w[i2 - 2], 19) ^ (w[i2 - 2] >>> 10);
+        w[i2] = (w[i2 - 16] + s0 + w[i2 - 7] + s1) >>> 0;
+      }
+      var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+      for (var i3 = 0; i3 < 64; i3++) {
+        var S1 = sha256Rotr(e, 6) ^ sha256Rotr(e, 11) ^ sha256Rotr(e, 25);
+        var ch = (e & f) ^ ((~e) & g);
+        var temp1 = (hh + S1 + ch + SHA256_K[i3] + w[i3]) >>> 0;
+        var S0 = sha256Rotr(a, 2) ^ sha256Rotr(a, 13) ^ sha256Rotr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var temp2 = (S0 + maj) >>> 0;
+        hh = g; g = f; f = e; e = (d + temp1) >>> 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+      }
+      h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+      h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+    }
+    var out = "";
+    for (var oi = 0; oi < 8; oi++) out += ("00000000" + (h[oi] >>> 0).toString(16)).slice(-8);
+    return out;
+  }
+  function authBytesToHex(buf) {
+    var bytes = new Uint8Array(buf);
+    var out = "";
+    for (var i = 0; i < bytes.length; i++) out += ("0" + bytes[i].toString(16)).slice(-2);
+    return out;
+  }
+  function authRandomSaltHex() {
+    var bytes = [];
+    try {
+      if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+        var buf = new Uint8Array(16);
+        window.crypto.getRandomValues(buf);
+        for (var i = 0; i < buf.length; i++) bytes.push(buf[i]);
+      } else {
+        for (var j = 0; j < 16; j++) bytes.push(Math.floor(Math.random() * 256));
+      }
+    } catch (e) {
+      for (var k = 0; k < 16; k++) bytes.push(Math.floor(Math.random() * 256));
+    }
+    var out = "";
+    for (var n = 0; n < bytes.length; n++) out += ("0" + bytes[n].toString(16)).slice(-2);
+    return out;
+  }
+  function authHashPin(pin, salt, cb) {
+    var input = String(salt == null ? "" : salt) + ":" + String(pin == null ? "" : pin);
+    try {
+      var c = window.crypto;
+      if (c && c.subtle && typeof c.subtle.digest === "function" && typeof window.TextEncoder === "function") {
+        var pr = c.subtle.digest("SHA-256", new window.TextEncoder().encode(input));
+        if (pr && typeof pr.then === "function") {
+          pr.then(function (buf) { cb(authBytesToHex(buf)); }, function () { cb(sha256Hex(input)); });
+          return;
+        }
+      }
+    } catch (e) {}
+    cb(sha256Hex(input));
+  }
+
+  /* ── friendly device label + local optional device nickname ─────── */
+  function detectDeviceLabel() {
+    try {
+      var nav = window.navigator || {};
+      var ua = String(nav.userAgent || "");
+      var plat = String(nav.platform || "");
+      var touch = Number(nav.maxTouchPoints || 0);
+      var dev = "Unknown device";
+      if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && touch > 1)) dev = "iPad";
+      else if (/iPhone|iPod/i.test(ua)) dev = "iPhone";
+      else if (/Android/i.test(ua)) dev = "Android";
+      else if (/Windows NT/i.test(ua)) dev = "Windows PC";
+      else if (/Macintosh|Mac OS X/i.test(ua) || /Mac/i.test(plat)) dev = "MacBook / macOS";
+      else if (/Linux/i.test(ua)) dev = "Linux PC";
+      var br = "";
+      if (/Pickle/i.test(ua)) br = "Pickle";
+      else if (/EdgiOS\//i.test(ua) || /Edg\//i.test(ua)) br = "Edge";
+      else if (/CriOS\//i.test(ua)) br = "Chrome";
+      else if (/FxiOS\//i.test(ua)) br = "Firefox";
+      else if (/Chrome\//i.test(ua)) br = "Chrome";
+      else if (/Firefox\//i.test(ua)) br = "Firefox";
+      else if (/Safari\//i.test(ua) && /Version\//i.test(ua)) br = "Safari";
+      return dev + (br ? " · " + br : "");
+    } catch (e) { return "Unknown device"; }
+  }
+  function getDeviceName() {
+    var v = lsGetRaw(DEVICE_NAME_KEY);
+    return v ? String(v).trim().slice(0, 60) : "";
+  }
+  function kstTimeText(ms) {
+    var d = new Date((Number(ms) || 0) + 9 * 3600 * 1000);
+    var p2 = function (n) { return String(n).padStart(2, "0"); };
+    return d.getUTCFullYear() + "-" + p2(d.getUTCMonth() + 1) + "-" + p2(d.getUTCDate()) + " " + p2(d.getUTCHours()) + ":" + p2(d.getUTCMinutes());
+  }
+
+  /* ── access-log recording (Firebase via sync.js; local cache/queue) ── */
+  function recordAccessLog(type, extra) {
+    try {
+      var api = window.__AAITTEM_SYNC__;
+      if (!api || typeof api.appendLog !== "function") return null;
+      var e = {
+        id: "lg_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8),
+        type: type,
+        at: Date.now(),
+        role: AUTH.sessionRole || "public",
+        device: detectDeviceLabel()
+      };
+      var dn = getDeviceName();
+      if (dn) e.deviceName = dn;
+      if (extra) {
+        if (extra.code) e.code = String(extra.code);
+        if (extra.name) e.name = String(extra.name);
+        if (extra.which) e.which = String(extra.which);
+      }
+      api.appendLog(e);
+      return e;
+    } catch (err) { return null; }
+  }
+  function initAppOpenLog() {
+    try {
+      if (window.__SHINSUNG_APP_OPEN_LOGGED__ === true) return;
+      window.__SHINSUNG_APP_OPEN_LOGGED__ = true;
+      recordAccessLog("app_open", {});
+    } catch (e) {}
+  }
+  function logCategoryOf(type) {
+    if (type === "app_open" || type === "editor_unlock" || type === "owner_unlock") return "access";
+    if (type === "edit_save" || type === "item_create" || type === "reset_all") return "edit";
+    if (type === "print_p1" || type === "print_p2") return "print";
+    return "edit";
+  }
+  function logEventKey(type) {
+    if (type === "app_open") return "auth.evAppOpen";
+    if (type === "editor_unlock") return "auth.evEditorUnlock";
+    if (type === "owner_unlock") return "auth.evOwnerUnlock";
+    if (type === "edit_save") return "auth.evEditSave";
+    if (type === "item_create") return "auth.evItemCreate";
+    if (type === "print_p1") return "auth.evPrintP1";
+    if (type === "print_p2") return "auth.evPrintP2";
+    if (type === "reset_all") return "auth.evResetAll";
+    return "auth.evEditSave";
+  }
+  function logRowHtml(e) {
+    var cat = logCategoryOf(e.type);
+    var icon = cat === "access" ? "🔓" : (cat === "print" ? "🖨" : "✎");
+    var dn = clean(e.deviceName || "");
+    var meta = (dn ? '<span class="log-devname">' + esc(dn) + '</span><span class="log-sep">·</span>' : '') +
+      '<span class="log-device">' + esc(e.device || "—") + '</span>';
+    var detail = "";
+    if (e.code || e.name) {
+      detail = '<div class="log-detail">' + (e.code ? '<span class="log-code">' + esc(e.code) + '</span>' : '') +
+        (e.name ? '<span class="log-name">' + esc(clean(e.name)) + '</span>' : '') + '</div>';
+    }
+    return '<li class="log-row log-cat-' + cat + '"><div class="log-top"><span class="log-time">' + esc(kstTimeText(e.at)) +
+      '</span><span class="log-badge">' + icon + ' ' + bi(logEventKey(e.type)) + '</span></div>' +
+      '<div class="log-meta">' + meta + '</div>' + detail + '</li>';
+  }
+  function filteredLogs() {
+    var f = state.dc.logFilter || "all";
+    var list = LOG_UI.entries || [];
+    if (f === "all") return list.slice(0, 200);
+    return list.filter(function (e) { return logCategoryOf(e.type) === f; }).slice(0, 200);
+  }
+  function renderLogListHtml() {
+    if (LOG_UI.loading && !(LOG_UI.entries && LOG_UI.entries.length)) return '<p class="log-empty">' + bi("auth.logLoading") + '</p>';
+    var list = filteredLogs();
+    if (!list.length) return '<p class="log-empty">' + bi("auth.logEmpty") + '</p>';
+    return '<ol class="log-list">' + list.map(logRowHtml).join("") + '</ol>';
+  }
+  function updateOwnerLogListDom() {
+    var el = $("#owner-log-list");
+    if (!el) return;
+    el.innerHTML = renderLogListHtml();
+    var f = state.dc.logFilter || "all";
+    $$("[data-log-filter]").forEach(function (b) {
+      b.setAttribute("aria-pressed", b.getAttribute("data-log-filter") === f ? "true" : "false");
+    });
+  }
+  function refreshAccessLogs(cb) {
+    if (!authIsOwner()) { if (cb) cb(); return; }
+    var api = window.__AAITTEM_SYNC__;
+    LOG_UI.loading = true;
+    updateOwnerLogListDom();
+    if (!api || typeof api.getLogs !== "function") {
+      LOG_UI.loading = false; LOG_UI.loaded = true; LOG_UI.entries = [];
+      if (cb) cb(); updateOwnerLogListDom();
+      return;
+    }
+    try {
+      api.getLogs(function (entries) {
+        LOG_UI.loading = false;
+        LOG_UI.loaded = true;
+        LOG_UI.entries = Array.isArray(entries) ? entries.slice(0, 200) : [];
+        if (cb) cb();
+        updateOwnerLogListDom();
+      });
+    } catch (e) {
+      LOG_UI.loading = false; LOG_UI.loaded = true;
+      if (cb) cb(); updateOwnerLogListDom();
+    }
+  }
+  function clearOwnerLogs() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var api = window.__AAITTEM_SYNC__;
+    var done = function (ok) {
+      LOG_UI.entries = []; LOG_UI.loading = false; LOG_UI.loaded = true;
+      updateOwnerLogListDom();
+      toast(biText(ok ? "auth.logCleared" : "auth.logClearOffline"));
+    };
+    if (!api || typeof api.clearLogs !== "function") { done(false); return; }
+    try { api.clearLogs(done); } catch (e) { done(false); }
+  }
+
+  /* ── auth config resolution (local cache + Firebase newest-wins) ── */
+  function ensureAuthConfig(cb) {
+    var token = ++AUTH.resolveToken;
+    var local = authReadLocal();
+    if (local) { AUTH.config = local; AUTH.resolved = true; }
+    else { AUTH.config = null; AUTH.resolved = false; }
+    AUTH.checking = true;
+    var finished = false;
+    var finish = function (cfg) {
+      if (finished || token !== AUTH.resolveToken) return;
+      finished = true;
+      AUTH.checking = false;
+      AUTH.resolved = true;
+      if (cfg && authConfigValid(cfg)) {
+        var prev = AUTH.config;
+        AUTH.config = cfg;
+        authWriteLocal(cfg);
+        if (AUTH.sessionRole && prev && Number(prev.updatedAt) !== Number(cfg.updatedAt)) {
+          AUTH.sessionRole = null;
+          AUTH.gateError = "";
+        }
+      }
+      if (cb) cb();
+    };
+    var api = window.__AAITTEM_SYNC__;
+    if (!api || typeof api.resolveAuthConfig !== "function") { finish(AUTH.config); return; }
+    var timer = null;
+    try { timer = setTimeout(function () { finish(AUTH.config); }, 3500); } catch (e) {}
+    try {
+      api.resolveAuthConfig(function (cfg) {
+        try { if (timer) clearTimeout(timer); } catch (e2) {}
+        finish(cfg || AUTH.config);
+      });
+    } catch (e3) {
+      try { if (timer) clearTimeout(timer); } catch (e4) {}
+      finish(AUTH.config);
+    }
+  }
+  function persistAuthConfig(next, done) {
+    if (!authConfigValid(next)) { if (done) done(false); return; }
+    AUTH.config = { salt: next.salt, masterHash: next.masterHash, editHash: next.editHash, updatedAt: Number(next.updatedAt) };
+    authWriteLocal(AUTH.config);
+    var api = window.__AAITTEM_SYNC__;
+    if (api && typeof api.saveAuthConfig === "function") {
+      try { api.saveAuthConfig(AUTH.config, function (ok) { if (done) done(ok); }); return; } catch (e) {}
+    }
+    if (done) done(false);
+  }
+
+  /* ── PIN gate / first-time setup / owner forms ──────────────────── */
+  function authCreditHtml() {
+    return '<footer class="credit-line dc-credit">Developed by <b class="credit-name">Shakil</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
+  }
+  function renderAuthShell(innerHtml) {
+    var app = $("#app");
+    app.innerHTML = '<main class="page dc-page auth-page">' +
+      '<header class="dc-hero auth-hero">' +
+        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="dc-back">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+        '<h1>' + bi("dc.title") + '</h1>' +
+      '</header>' +
+      '<section class="auth-card" id="auth-card">' + innerHtml + '</section>' +
+      authCreditHtml() +
+    '</main>';
+  }
+  function renderAuthLoading() {
+    renderAuthShell('<div class="auth-loading"><span class="auth-spinner" aria-hidden="true"></span><p>' + bi("auth.checking") + '</p></div>');
+  }
+  function showAuthError(msg, isSetup) {
+    if (isSetup) AUTH.setupError = msg || "";
+    else AUTH.gateError = msg || "";
+    var el = $("#auth-error");
+    if (el) {
+      el.textContent = msg || "";
+      el.hidden = !msg;
+      try { el.classList.remove("auth-shake"); void el.offsetWidth; el.classList.add("auth-shake"); } catch (e) {}
+    }
+  }
+  function renderAuthSetup() {
+    var inner =
+      '<div class="auth-setup-head"><span class="auth-lock-ring" aria-hidden="true">🔐</span><h2 class="auth-card-title">' + bi("auth.setupTitle") + '</h2><p class="auth-card-sub">' + bi("auth.setupSub") + '</p></div>' +
+      '<div class="auth-field">' +
+        '<label class="auth-label" for="setup-master">' + bi("auth.masterLabel") + '</label>' +
+        '<p class="auth-hint">' + bi("auth.masterHint") + '</p>' +
+        '<input id="setup-master" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="' + attr(biText("auth.masterLabel")) + '">' +
+        '<input id="setup-master2" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + attr(biText("auth.confirmLabel")) + '" aria-label="' + attr(biText("auth.masterLabel") + " — " + biText("auth.confirmLabel")) + '">' +
+      '</div>' +
+      '<div class="auth-field">' +
+        '<label class="auth-label" for="setup-edit">' + bi("auth.editLabel") + '</label>' +
+        '<p class="auth-hint">' + bi("auth.editHint") + '</p>' +
+        '<input id="setup-edit" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="' + attr(biText("auth.editLabel")) + '">' +
+        '<input id="setup-edit2" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + attr(biText("auth.confirmLabel")) + '" aria-label="' + attr(biText("auth.editLabel") + " — " + biText("auth.confirmLabel")) + '">' +
+      '</div>' +
+      '<p class="form-error auth-error" id="auth-error" role="alert"' + (AUTH.setupError ? '' : ' hidden') + '>' + esc(AUTH.setupError) + '</p>' +
+      '<button type="button" class="btn btn-gold btn-block auth-submit" id="auth-setup-btn" data-action="auth-setup">' + bi("auth.createBtn") + '</button>';
+    renderAuthShell(inner);
+  }
+  function renderAuthGate() {
+    var inner =
+      '<div class="auth-setup-head"><span class="auth-lock-ring" aria-hidden="true">🔒</span><h2 class="auth-card-title">' + bi("auth.unlockTitle") + '</h2><p class="auth-card-sub">' + bi("auth.gateSub") + '</p></div>' +
+      '<div class="auth-field">' +
+        '<input id="dc-pin" class="input auth-input auth-pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + attr(biText("auth.pinPlaceholder")) + '" aria-label="' + attr(biText("auth.pinPlaceholder")) + '">' +
+      '</div>' +
+      '<p class="form-error auth-error" id="auth-error" role="alert"' + (AUTH.gateError ? '' : ' hidden') + '>' + esc(AUTH.gateError) + '</p>' +
+      '<button type="button" class="btn btn-gold btn-block auth-submit" id="auth-unlock-btn" data-action="auth-unlock">' + bi("auth.unlock") + '</button>';
+    renderAuthShell(inner);
+  }
+  function handleAuthSetup() {
+    if (AUTH.setupBusy) return;
+    var master = String(($("#setup-master") || {}).value || "").trim();
+    var master2 = String(($("#setup-master2") || {}).value || "").trim();
+    var edit = String(($("#setup-edit") || {}).value || "").trim();
+    var edit2 = String(($("#setup-edit2") || {}).value || "").trim();
+    if (!/^[0-9]{4,8}$/.test(master)) { showAuthError(biText("auth.errMaster"), true); return; }
+    if (!/^[0-9]{4}$/.test(edit)) { showAuthError(biText("auth.errEdit"), true); return; }
+    if (master !== master2 || edit !== edit2) { showAuthError(biText("auth.errMatch"), true); return; }
+    if (master === edit) { showAuthError(biText("auth.errDiff"), true); return; }
+    AUTH.setupBusy = true;
+    showAuthError("", true);
+    var salt = authRandomSaltHex();
+    authHashPin(master, salt, function (masterHash) {
+      authHashPin(edit, salt, function (editHash) {
+        if (masterHash === editHash) { AUTH.setupBusy = false; showAuthError(biText("auth.errDiff"), true); return; }
+        var cfg = { salt: salt, masterHash: masterHash, editHash: editHash, updatedAt: Date.now() };
+        persistAuthConfig(cfg, function (ok) {
+          AUTH.setupBusy = false;
+          AUTH.sessionRole = "owner";
+          AUTH.gateError = ""; AUTH.setupError = "";
+          ["setup-master", "setup-master2", "setup-edit", "setup-edit2"].forEach(function (id) { var el = $("#" + id); if (el) el.value = ""; });
+          recordAccessLog("owner_unlock", {});
+          refreshAccessLogs();
+          if (state.view === "dataCenter") { render(); try { window.scrollTo(0, 0); } catch (e) {} }
+          toast(biText(ok ? "auth.setupDone" : "auth.savedOffline"));
+        });
+      });
+    });
+  }
+  function handleAuthUnlock() {
+    if (AUTH.unlockBusy) return;
+    if (!authConfigValid(AUTH.config)) { if (state.view === "dataCenter") render(); return; }
+    var pin = String(($("#dc-pin") || {}).value || "").trim();
+    if (!/^[0-9]{4,8}$/.test(pin)) { showAuthError(biText("auth.wrongPin"), false); return; }
+    AUTH.unlockBusy = true;
+    showAuthError("", false);
+    var cfg = AUTH.config;
+    authHashPin(pin, cfg.salt, function (hash) {
+      AUTH.unlockBusy = false;
+      var role = authTimingSafeEqual(hash, cfg.masterHash) ? "owner" : (authTimingSafeEqual(hash, cfg.editHash) ? "editor" : null);
+      if (!role) {
+        showAuthError(biText("auth.wrongPin"), false);
+        var inp = $("#dc-pin");
+        if (inp) { inp.value = ""; try { inp.focus(); } catch (e) {} }
+        return;
+      }
+      AUTH.sessionRole = role;
+      AUTH.gateError = ""; AUTH.setupError = "";
+      state.dc.pane = "items"; state.dc.savedMsg = "";
+      recordAccessLog(role === "owner" ? "owner_unlock" : "editor_unlock", {});
+      if (role === "owner") refreshAccessLogs();
+      render();
+      try { window.scrollTo(0, 0); } catch (e2) {}
+    });
+  }
+  function lockDataCenter() {
+    AUTH.sessionRole = null;
+    AUTH.gateError = ""; AUTH.setupError = "";
+    state.dc.pane = "items";
+    state.dc.savedMsg = "";
+    closeZoom();
+    render();
+    try { window.scrollTo(0, 0); } catch (e) {}
+  }
+  function setOwnerSettingsMsg(msg, isErr) {
+    var el = $("#owner-settings-msg");
+    if (!el) return;
+    el.textContent = msg || "";
+    el.hidden = !msg;
+    try { el.className = "auth-error owner-settings-msg " + (isErr ? "is-err" : "is-ok"); } catch (e) {}
+  }
+  function handlePinChange(kind) {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var cfg = AUTH.config;
+    if (!authConfigValid(cfg)) return;
+    var p1 = String(($(kind === "edit" ? "#owner-edit-pin" : "#owner-master-pin") || {}).value || "").trim();
+    var p2 = String(($(kind === "edit" ? "#owner-edit-pin2" : "#owner-master-pin2") || {}).value || "").trim();
+    var okLen = kind === "edit" ? /^[0-9]{4}$/.test(p1) : /^[0-9]{4,8}$/.test(p1);
+    if (!okLen) { setOwnerSettingsMsg(biText(kind === "edit" ? "auth.errEdit" : "auth.errMaster"), true); return; }
+    if (p1 !== p2) { setOwnerSettingsMsg(biText("auth.errMatch"), true); return; }
+    authHashPin(p1, cfg.salt, function (hash) {
+      var other = kind === "edit" ? AUTH.config.masterHash : AUTH.config.editHash;
+      if (authTimingSafeEqual(hash, other)) { setOwnerSettingsMsg(biText("auth.errDiff"), true); return; }
+      var next = {
+        salt: AUTH.config.salt,
+        masterHash: kind === "master" ? hash : AUTH.config.masterHash,
+        editHash: kind === "edit" ? hash : AUTH.config.editHash,
+        updatedAt: Date.now()
+      };
+      if (next.updatedAt <= Number(AUTH.config.updatedAt)) next.updatedAt = Number(AUTH.config.updatedAt) + 1;
+      persistAuthConfig(next, function (ok) {
+        var m = $("#owner-edit-pin"); if (m) m.value = "";
+        m = $("#owner-edit-pin2"); if (m) m.value = "";
+        m = $("#owner-master-pin"); if (m) m.value = "";
+        m = $("#owner-master-pin2"); if (m) m.value = "";
+        setOwnerSettingsMsg(biText(ok ? "auth.pinSaved" : "auth.savedOffline"), !ok);
+        toast(biText(ok ? "auth.pinSaved" : "auth.savedOffline"));
+      });
+    });
+  }
+  function handleSaveDeviceName() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var input = $("#owner-device-name");
+    var val = String(input ? input.value : "").trim().slice(0, 60);
+    try {
+      if (val) window.localStorage.setItem(DEVICE_NAME_KEY, val);
+      else window.localStorage.removeItem(DEVICE_NAME_KEY);
+    } catch (e) {}
+    if (input) input.value = val;
+    setOwnerSettingsMsg(biText("auth.deviceSaved"), false);
+    toast(biText("auth.deviceSaved"));
+  }
+  function renderOwnerLogCardHtml() {
+    var f = state.dc.logFilter || "all";
+    var filterBtn = function (val, key) {
+      return '<button type="button" class="log-filter" data-action="log-filter" data-log-filter="' + val + '" aria-pressed="' + (f === val ? "true" : "false") + '">' + bi(key) + '</button>';
+    };
+    return '<section class="dc-tool-card owner-log-card" id="owner-logs-card">' +
+      '<div class="owner-log-head"><div class="dc-tool-main"><h3>' + bi("auth.logTitle") + '</h3><p>' + bi("auth.logDesc") + '</p></div>' +
+      '<button type="button" class="btn btn-ghost dc-tool-btn log-refresh-btn" data-action="owner-logs-refresh">🔄 ' + bi("auth.logRefresh") + '</button></div>' +
+      '<div class="log-filters" role="group" aria-label="' + attr(biText("auth.logTitle")) + '">' +
+        filterBtn("all", "dc.filterAll") + filterBtn("access", "auth.filterAccess") + filterBtn("edit", "auth.filterEdit") + filterBtn("print", "auth.filterPrint") +
+      '</div>' +
+      '<div id="owner-log-list" class="owner-log-list" aria-live="polite">' + renderLogListHtml() + '</div>' +
+      '<div class="owner-log-foot"><button type="button" class="btn btn-danger dc-tool-btn" data-action="owner-logs-clear">' + bi("auth.logClear") + '</button></div>' +
+    '</section>';
+  }
+  function renderOwnerSettingsHtml() {
+    var inputRow = function (id, maxLen, phKey, value) {
+      return '<input id="' + id + '" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="' + maxLen + '" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + attr(biText(phKey)) + '"' + (value != null ? ' value="' + attr(value) + '"' : '') + '>';
+    };
+    return '<section class="dc-tool-card owner-settings-card" id="owner-settings-card">' +
+      '<div class="dc-tool-main"><h3>' + bi("auth.pinSettings") + '</h3><p>' + bi("auth.pinSettingsDesc") + '</p></div>' +
+      '<div class="owner-pin-group"><h4 class="owner-subhead">' + bi("auth.changeEdit") + '</h4><p class="auth-hint">' + bi("auth.editHint") + '</p>' +
+        '<div class="owner-pin-row">' + inputRow("owner-edit-pin", 4, "auth.newPin") + inputRow("owner-edit-pin2", 4, "auth.confirmLabel") +
+        '<button type="button" class="btn btn-ghost owner-btn" data-action="change-edit-pin">' + bi("auth.savePin") + '</button></div></div>' +
+      '<div class="owner-pin-group"><h4 class="owner-subhead">' + bi("auth.changeMaster") + '</h4><p class="auth-hint">' + bi("auth.masterHint") + '</p>' +
+        '<div class="owner-pin-row">' + inputRow("owner-master-pin", 8, "auth.newPin") + inputRow("owner-master-pin2", 8, "auth.confirmLabel") +
+        '<button type="button" class="btn btn-ghost owner-btn" data-action="change-master-pin">' + bi("auth.savePin") + '</button></div></div>' +
+      '<div class="owner-pin-group"><h4 class="owner-subhead">' + bi("auth.deviceName") + '</h4><p class="auth-hint">' + bi("auth.deviceNameDesc") + '</p>' +
+        '<div class="owner-pin-row"><input id="owner-device-name" class="input auth-input" type="text" maxlength="60" autocomplete="off" placeholder="' + attr(biText("auth.deviceNamePh")) + '" value="' + attr(getDeviceName()) + '" aria-label="' + attr(biText("auth.deviceName")) + '">' +
+        '<button type="button" class="btn btn-ghost owner-btn" data-action="save-device-name">' + bi("auth.saveDevice") + '</button></div></div>' +
+      '<p class="auth-error owner-settings-msg" id="owner-settings-msg" role="status" hidden></p>' +
+    '</section>';
+  }
+
   /* ── runtime data ─────────────────────────────────────────────── */
   var ITEMS = [];
   var ITEM_BY_ID = new Map();
@@ -835,7 +1397,7 @@
     }).join("");
     return '<section class="injps-card' + (panel ? " injps-panel" : "") + '" id="' + (panel ? "injps-detail-panel" : "injps-detail") + '">' +
       '<div class="injps-card-top"><h3 class="injps-card-h">' + injPsTitleHtml('<span class="injps-mach">' + esc(m) + '호기</span>') + '</h3>' +
-      '<button type="button" class="injps-edit-btn" data-action="edit-injps" aria-label="' + attr(biText("injps.editBtnAria")) + '">' + bi("injps.editBtn") + '</button></div>' +
+      (authIsUnlocked() ? '<button type="button" class="injps-edit-btn" data-action="edit-injps" aria-label="' + attr(biText("injps.editBtnAria")) + '">' + bi("injps.editBtn") + '</button>' : '') + '</div>' +
       (has ? "" : '<p class="injps-empty">' + bi("injps.panelEmpty") + '</p>') +
       '<div class="injps-grid">' + head + body + '</div></section>';
   }
@@ -1483,7 +2045,7 @@
     detail: { id: null, machine: 0, mold: null, note: "", query: "", showAllCols: true, fromChoices: false, psOpen: false },
     standard: { id: null, showOriginal: false, machine: 0 },
     stdZoom: { inline: 1, overlay: 1 },
-    dc: { pane: "items", side: "standard", query: "", visible: 60, savedMsg: "" },
+    dc: { pane: "items", side: "standard", query: "", visible: 60, savedMsg: "", logFilter: "all" },
     editItem: { id: null, returnTo: "dataCenter", returnMachine: 0, returnMold: null, tab: "basic", draft: null, savedMsg: false },
     editStandard: { id: null, returnTo: "dataCenter" },
     checkSheet: { id: null, from: "detail" },
@@ -1530,7 +2092,24 @@
 
   /* ── navigation ───────────────────────────────────────────────── */
   function goHome() { state.view = "home"; state.detail.id = null; closeZoom(); render(); window.scrollTo(0, 0); }
-  function openDataCenter() { state.view = "dataCenter"; state.dc.pane = "items"; state.dc.side = "standard"; state.dc.visible = 60; state.dc.savedMsg = ""; closeZoom(); render(); window.scrollTo(0, 0); }
+  function openDataCenter() {
+    state.view = "dataCenter";
+    state.dc.pane = "items";
+    state.dc.side = "standard";
+    state.dc.visible = 60;
+    state.dc.savedMsg = "";
+    state.dc.logFilter = "all";
+    AUTH.gateError = "";
+    AUTH.setupError = "";
+    closeZoom();
+    if (!authIsUnlocked()) {
+      ensureAuthConfig(function () {
+        if (state.view === "dataCenter" && !authIsUnlocked()) render();
+      });
+    }
+    render();
+    window.scrollTo(0, 0);
+  }
   function openDetail(id, machine, note, mold, fromChoices) {
     state.detail = {
       id: Number(id), machine: machine || 0, mold: mold == null ? null : mold, note: note || "",
@@ -1588,6 +2167,7 @@
     window.scrollTo(0, 0);
   }
   function openItemEditor(id, returnTo) {
+    if (!authIsUnlocked()) { openDataCenter(); return; }
     if (id == null || !ITEM_BY_ID.get(Number(id))) { openNewCustom(); return; }
     var ed = state.editItem;
     ed.id = Number(id);
@@ -1607,6 +2187,7 @@
      active machine and scroll straight to #injps-card (inj_ps section).
      Saves through the existing inj_ps_patch:<itemId> no-duplication path. */
   function openInjPsEditor(id, machine) {
+    if (!authIsUnlocked()) { openDataCenter(); return; }
     var item = ITEM_BY_ID.get(Number(id));
     if (!item) return;
     var m = Math.round(Number(machine)) || 0;
@@ -1628,6 +2209,7 @@
     }
   }
   function openStandardEditor(id) {
+    if (!authIsUnlocked()) { openDataCenter(); return; }
     state.editStandard = { id: Number(id), returnTo: "dataCenter" };
     state.view = "editStandard";
     render();
@@ -1655,6 +2237,7 @@
     window.scrollTo(0, 0);
   }
   function openCheckEditor(id) {
+    if (!authIsUnlocked()) { openDataCenter(); return; }
     state.editCheck = { id: Number(id), draft: null };
     state.view = "editCheck";
     closeZoom();
@@ -1662,6 +2245,7 @@
     window.scrollTo(0, 0);
   }
   function openNewCustom() {
+    if (!authIsUnlocked()) { openDataCenter(); return; }
     state.newCustom = { machines: [], photo: "", moldPhoto: "" };
     state.view = "newCustom";
     closeZoom();
@@ -2265,7 +2849,7 @@
 
     var html = '<main class="page">' +
       '<div class="detail-top"><button type="button" class="btn-back" data-action="back-detail">← ' + bi(d.fromChoices ? "detail.backMold" : "detail.backNew") + '</button>' +
-      '<div class="detail-top-actions">' + langPillHtml(true) + '<button type="button" class="btn btn-ghost" data-action="edit-item">✎ ' + bi("detail.edit") + '</button></div></div>' +
+      '<div class="detail-top-actions">' + langPillHtml(true) + (authIsUnlocked() ? '<button type="button" class="btn btn-ghost" data-action="edit-item">✎ ' + bi("detail.edit") + '</button>' : '') + '</div></div>' +
       (d.note ? '<p class="other-file-note">' + esc(d.note) + '</p>' : '') +
       '<section class="detail-card"><div class="detail-hero">' +
         '<div class="detail-head-row"><div class="detail-head-main"><div class="badge-row">' +
@@ -2979,6 +3563,14 @@
      (Page 2 only) print as separate 1-page A4 landscape sheets. A root class
      hides the other page inside @media print; it is cleared on afterprint
      (with a fallback timer for WebViews that never fire it). */
+  function currentPrintCode() {
+    var id = null;
+    if (state.view === "standard" && state.standard && state.standard.id != null) id = state.standard.id;
+    else if (state.view === "checkSheet" && state.checkSheet && state.checkSheet.id != null) id = state.checkSheet.id;
+    else if (state.view === "detail" && state.detail && state.detail.id != null) id = state.detail.id;
+    var it = id != null ? ITEM_BY_ID.get(Number(id)) : null;
+    return it ? it.code : "";
+  }
   function printSplitSheet(which) {
     var root = document.documentElement;
     var cls = which === "p1" ? "print-only-p1" : "print-only-p2";
@@ -2991,6 +3583,7 @@
       try { window.removeEventListener("afterprint", clear); } catch (e) {}
     };
     try { window.addEventListener("afterprint", clear); } catch (e) {}
+    recordAccessLog(which === "p1" ? "print_p1" : "print_p2", { code: currentPrintCode(), which: which });
     try { window.print(); } catch (e) {}
     setTimeout(clear, 2000);
   }
@@ -3224,6 +3817,11 @@
 
   function renderDataCenter() {
     var app = $("#app");
+    if (!authIsUnlocked()) {
+      if (!AUTH.config && AUTH.checking) { renderAuthLoading(); return; }
+      if (!AUTH.config) { renderAuthSetup(); return; }
+      renderAuthGate(); return;
+    }
     var dc = state.dc;
     var pane = dc.pane === "backup" ? "backup" : "items";
     var stats = getStats();
@@ -3232,8 +3830,12 @@
       '<button type="button" class="dc-tab dc-tab-new" role="tab" data-action="new-custom" aria-selected="false"><span class="dc-plus" aria-hidden="true">＋</span>' + bi("dc.tabNew") + '</button>' +
       '<button type="button" class="dc-tab" role="tab" data-dc-pane="backup" aria-selected="' + (pane === "backup" ? "true" : "false") + '">' + bi("dc.tabBackup") + '</button>' +
       '</nav>';
+    var roleBadge = authIsOwner()
+      ? '<span class="dc-role-badge owner">👑 ' + bi("auth.roleOwner") + '</span>'
+      : '<span class="dc-role-badge editor">✎ ' + bi("auth.roleEditor") + '</span>';
+    var lockBtn = '<button type="button" class="dc-lock-btn" data-action="dc-lock">🔒 ' + bi("auth.lock") + '</button>';
     var hero = '<header class="dc-hero">' +
-        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="dc-back">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="dc-back">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + roleBadge + lockBtn + langPillHtml(true) + '</div>' +
         '<h1>' + bi("dc.title") + '</h1>' +
         '<p class="dc-hero-sub">' + bi(pane === "backup" ? "dc.subBackup" : "dc.subItems") + '</p>' +
         '<div class="dc-stats-line"><span><b>' + stats.items + '</b>' + bi("dc.statItems") + '</span><span class="dot" aria-hidden="true">·</span><span><b>' + stats.standards + '</b>' + bi("dc.statStandards") + '</span><span class="dot" aria-hidden="true">·</span><span><b>' + stats.photos + '</b>' + bi("dc.statPhotos") + '</span></div>' +
@@ -3254,20 +3856,26 @@
         '<div id="dc-list-area"></div>' +
       '</section>';
     } else {
+      var logCardHtml = authIsOwner() ? renderOwnerLogCardHtml() : "";
+      var ownerTailHtml = "";
+      if (authIsOwner()) {
+        ownerTailHtml = renderOwnerSettingsHtml() +
+          '<div class="dc-tool-card dc-tool-danger"><div class="dc-tool-main"><h3>' + bi("dc.resetAll") + '</h3><p>' + bi("dc.resetAllDesc") + '</p></div>' +
+          '<button type="button" class="btn btn-danger dc-tool-btn" data-action="reset-all-edits">' + bi("dc.resetAll") + '</button></div>';
+      }
       body = '<section class="dc-pane" id="dc-pane-backup">' +
         '<div class="dc-tool-card dc-sync-card" id="dc-sync-card"><div class="dc-tool-main"><h3 class="sync-title"><span class="sync-dot" id="sync-dot" data-state="' + attr(SYNC_UI.state) + '" aria-hidden="true"></span>' + bi("sync.title") + '</h3><p>' + bi("sync.desc") + '</p>' +
           '<p class="sync-status-line"><span class="sync-badge" id="sync-badge" data-state="' + attr(SYNC_UI.state) + '" role="status">' + syncBadgeHtml(SYNC_UI.state) + '</span><span class="sync-last" id="sync-last"' + (SYNC_UI.lastSyncAt ? '' : ' hidden') + '>' + syncLastHtml() + '</span></p></div>' +
           '<button type="button" class="btn btn-ghost dc-tool-btn" data-action="sync-now">🔄 ' + bi("sync.now") + '</button></div>' +
-        '<div class="dc-tool-card"><div class="dc-tool-main"><h3>' + bi("dc.export") + '</h3><p>' + bi("dc.exportDesc") + '</p></div>' +
+        '<div class="dc-tool-card dc-backup-save-card"><div class="dc-tool-main"><h3>' + bi("dc.export") + '</h3><p>' + bi("dc.exportDesc") + '</p></div>' +
           '<button type="button" class="btn btn-gold dc-tool-btn" data-action="export-backup">⬇ ' + bi("dc.export") + '</button></div>' +
-        '<div class="dc-tool-card"><div class="dc-tool-main"><h3>' + bi("dc.import") + '</h3><p>' + bi("dc.importDesc") + '</p></div>' +
+        logCardHtml +
+        '<div class="dc-tool-card dc-backup-load-card"><div class="dc-tool-main"><h3>' + bi("dc.import") + '</h3><p>' + bi("dc.importDesc") + '</p></div>' +
           '<button type="button" class="btn btn-ghost dc-tool-btn" data-action="import-backup">⬆ ' + bi("dc.import") + '</button></div>' +
         '<input type="file" id="import-file" accept="application/json,.json" hidden aria-label="' + attr(biText("dc.importFileAria")) + '">' +
-        '<div class="dc-tool-card dc-tool-danger"><div class="dc-tool-main"><h3>' + bi("dc.resetAll") + '</h3><p>' + bi("dc.resetAllDesc") + '</p></div>' +
-          '<button type="button" class="btn btn-danger dc-tool-btn" data-action="reset-all-edits">' + bi("dc.resetAll") + '</button></div>' +
+        ownerTailHtml +
       '</section>';
     }
-    /* #10346 / #10355 — subtle creator credit at the bottom of the Data Center (never on printed A4 forms) */
     var credit = '<footer class="credit-line dc-credit">Developed by <b class="credit-name">Shakil</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
     app.innerHTML = '<main class="page dc-page">' + hero + tabsHtml + saved + body + credit + '</main>';
 
@@ -3345,6 +3953,7 @@
   var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:"];
 
   function exportBackup() {
+    if (!authIsUnlocked()) { openDataCenter(); return; }
     var keys = {};
     BACKUP_PREFIXES.forEach(function (p) {
       lsKeysWithPrefix(p).forEach(function (k) { var v = lsGetRaw(k); if (v != null) keys[k] = v; });
@@ -3368,6 +3977,7 @@
   }
 
   function handleImportFile(file) {
+    if (!authIsUnlocked()) { openDataCenter(); return; }
     var reader = new FileReader();
     reader.onerror = function () { toast(biText("dc.importErrRead")); };
     reader.onload = function () {
@@ -3415,12 +4025,14 @@
   /* 백업 · 관리 — 지우기: every saved custom edit key (the same keys the
      JSON backup exports) is removed and the original data comes back. */
   function resetAllCustomEdits() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
     BACKUP_PREFIXES.forEach(function (p) {
       lsKeysWithPrefix(p).forEach(function (k) { lsRemove(k); });
     });
     /* Only reached after the user confirms "맞춤 수정 모두 지우기" — send delete
        tombstones for every synced key this device knows so the clear reaches all devices. */
     try { syncTombstoneAll(); } catch (eS) {}
+    recordAccessLog("reset_all", {});
     reloadData();
     state.dc.pane = "items";
     state.dc.side = "standard";
@@ -3646,6 +4258,7 @@
      existing persistence keys: item_patch / user_items / cond_patch /
      std_patch / check_patch / check_ym / check_machine. */
   function saveItemEditorDraft(opts) {
+    if (!authIsUnlocked()) return false;
     opts = opts || {};
     var ed = state.editItem;
     var d = ed.draft;
@@ -3794,6 +4407,7 @@
     }
 
     reloadData();
+    recordAccessLog("edit_save", { code: values.code, name: values.name });
     var nextDraft = buildEditorDraft(savedId);
     ed.draft = nextDraft;
     ed.savedMsg = true;
@@ -4190,6 +4804,7 @@
   }
 
   function deleteUserItem(id) {
+    if (!authIsUnlocked()) { openDataCenter(); return; }
     lsRemove("user_items:" + id);
     lsRemove("cond_patch:" + id);
     lsRemove("inj_ps_patch:" + id);
@@ -4396,6 +5011,7 @@
       });
       var patch = { fields: out, moldPhotoData: photos.mold || "", productPhotoData: photos.product || "", updatedAt: new Date().toISOString() };
       if (!lsSetJSON("std_patch:" + id, patch)) return;
+      recordAccessLog("edit_save", { code: item.code, name: clean(item.name) });
       toast(biText("ed.savedToast"));
       state.dc.savedMsg = biText("se.saved", { code: item.code });
       state.view = "dataCenter";
@@ -5231,6 +5847,7 @@
   }
 
   function saveCheckEdits() {
+    if (!authIsUnlocked()) return;
     var id = state.editCheck.id;
     var item = ITEM_BY_ID.get(id);
     var cd = state.editCheck.draft;
@@ -5250,6 +5867,7 @@
     patch.cells = Object.assign({}, (patch.cells && typeof patch.cells === "object") ? patch.cells : {}, cells);
     patch.updatedAt = new Date().toISOString();
     if (!lsSetJSON("check_patch:" + id, patch)) return;
+    recordAccessLog("edit_save", { code: item.code, name: clean(item.name) });
     toast(biText("ed.savedToast"));
     state.dc.savedMsg = biText("cs.saved", { code: item.code });
     state.dc.pane = "items";
@@ -5567,6 +6185,7 @@
       var cp = buildCustomCheckPatch(item, { car: car, material: rubber, heatUpper: cond.heatUpper || "", heatLower: cond.heatLower || "", cureTime: cond.cureTime || "", injectionPressure: cond.injectionPressure || "" }, nowIso);
       if (cp) lsSetJSON("check_patch:" + id, cp);
       reloadData();
+      recordAccessLog("item_create", { code: code, name: name });
       toast(biText("ni.saved"));
       state.dc.savedMsg = biText("ni.saved");
       state.dc.pane = "items";
@@ -5718,6 +6337,27 @@
       case "close-zoom": closeZoom(); break;
       case "open-dc": openDataCenter(); break;
       case "dc-back": goHome(); break;
+      case "auth-setup": handleAuthSetup(); break;
+      case "auth-unlock": handleAuthUnlock(); break;
+      case "dc-lock": lockDataCenter(); break;
+      case "change-edit-pin": handlePinChange("edit"); break;
+      case "change-master-pin": handlePinChange("master"); break;
+      case "save-device-name": handleSaveDeviceName(); break;
+      case "owner-logs-refresh": refreshAccessLogs(); break;
+      case "log-filter":
+        state.dc.logFilter = actionEl.getAttribute("data-log-filter") || "all";
+        updateOwnerLogListDom();
+        break;
+      case "owner-logs-clear":
+        if (!authIsOwner()) { toast(biText("auth.ownerOnly")); break; }
+        openModal({
+          titleHtml: bi("auth.logClearTitle"),
+          bodyHtml: bi("auth.logClearBody"),
+          confirmLabel: biText("auth.logClearConfirm"),
+          cancelLabel: biText("dc.importCancel"),
+          onConfirm: clearOwnerLogs
+        });
+        break;
       case "back-detail": backFromDetail(); break;
       case "home": goHome(); break;
       case "edit-item": openItemEditor(state.detail.id, "detail"); break;
@@ -5736,7 +6376,10 @@
       case "new-custom": openNewCustom(); break;
       case "custom-cancel": state.view = "dataCenter"; state.dc.pane = "items"; render(); window.scrollTo(0, 0); break;
       case "std-back": backFromStandard(); break;
-      case "std-print": window.print(); break;
+      case "std-print":
+        if (state.view === "checkSheet") recordAccessLog("print_p2", { code: currentPrintCode(), which: "p2" });
+        window.print();
+        break;
       case "std-print-p1": printSplitSheet("p1"); break;
       case "std-print-p2": printSplitSheet("p2"); break;
       case "std-zoom": openStdZoom(); break;
@@ -5816,6 +6459,7 @@
         window.scrollTo(0, 0);
         break;
       case "reset-all-edits":
+        if (!authIsOwner()) { toast(biText("auth.ownerOnly")); break; }
         openModal({
           titleHtml: bi("dc.resetAllTitle"),
           bodyHtml: bi("dc.resetAllBody"),
@@ -6167,6 +6811,7 @@
   render();
   /* #11052 — Firebase realtime sync starts after the first offline render. */
   try { initCloudSync(); } catch (eSync) {}
+  try { initAppOpenLog(); } catch (eLog) {}
   /* #9884 — Home is already rendered underneath; the splash overlays it. */
   try { initIntroSplash(); } catch (e) {}
 
@@ -6263,6 +6908,23 @@
     },
     syncNow: function (cb) { var a = window.__AAITTEM_SYNC__; if (a && a.manualSync) a.manualSync(cb); else if (cb) cb(false); },
     syncCloud: function () { return window.__AAITTEM_SYNC__ || null; },
+    authState: function () {
+      return { unlocked: authIsUnlocked(), role: AUTH.sessionRole, hasConfig: !!AUTH.config, checking: AUTH.checking, resolved: AUTH.resolved,
+        config: AUTH.config ? { salt: AUTH.config.salt, masterHash: AUTH.config.masterHash, editHash: AUTH.config.editHash, updatedAt: AUTH.config.updatedAt } : null };
+    },
+    authTestUnlock: function (role) {
+      AUTH.sessionRole = role === "editor" ? "editor" : "owner";
+      AUTH.checking = false; AUTH.resolved = true;
+      if (!AUTH.config) AUTH.config = { salt: "testsalt00000000", masterHash: "0000000000000000000000000000000000000000000000000000000000000000", editHash: "1111111111111111111111111111111111111111111111111111111111111111", updatedAt: 1 };
+    },
+    authTestLock: function () { AUTH.sessionRole = null; },
+    authReadLocal: authReadLocal,
+    sha256Hex: sha256Hex,
+    authHashPin: authHashPin,
+    recordAccessLog: recordAccessLog,
+    setLogEntriesForTests: function (entries) { LOG_UI.entries = entries || []; LOG_UI.loading = false; LOG_UI.loaded = true; updateOwnerLogListDom(); },
+    renderAuthGate: renderAuthGate,
+    renderAuthSetup: renderAuthSetup,
     introSplashAllowed: introSplashAllowed,
     introAudioSrc: introAudioSrc,
     introAudio: function () { return introAudioRef; },

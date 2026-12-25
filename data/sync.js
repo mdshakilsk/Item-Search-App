@@ -22,6 +22,15 @@
   var RETRY_MS = 5000;
   var REQUEST_TIMEOUT_MS = 15000;
 
+  /* 3-tier PIN access control (no secrets here) and owner-only access logs. */
+  var AUTH_ROOT = "shinsung_auth_config";
+  var LOG_ROOT = "shinsung_access_logs";
+  var AUTH_LOCAL_KEY = "__shinsung_auth_config_v1";
+  var AUTH_PENDING_KEY = "__shinsung_auth_pending_v1";
+  var LOG_CACHE_KEY = "__shinsung_access_logs_cache_v1";
+  var LOG_QUEUE_KEY = "__shinsung_access_log_queue_v1";
+  var LOG_CLEAR_PENDING_KEY = "__shinsung_access_logs_clear_pending_v1";
+
   var PREFIXES = [];
   var started = false;
   var applying = false;
@@ -37,6 +46,8 @@
   var es = null;
   var esOpen = false;
   var flushTimer = null;
+  var logFlushing = false;
+  var logFlushWaiters = [];
   var pollTimer = null;
   var retryTimer = null;
   var flushWaiters = [];
@@ -408,6 +419,8 @@
       if (!es) connectSSE();
       pullAll();
       if (countKeys(pending)) flushPending();
+      flushAuthPending();
+      flushLogs();
     }, RETRY_MS);
   }
 
@@ -417,6 +430,8 @@
     if (!es) connectSSE();
     pullAll();
     if (countKeys(pending)) flushPending();
+    flushAuthPending();
+    flushLogs();
   }
   function onOffline() {
     if (!started) return;
@@ -448,6 +463,8 @@
       connectSSE();
       startPolling();
       if (countKeys(pending)) flushPending();
+      flushAuthPending();
+      flushLogs();
     });
   }
 
@@ -505,6 +522,241 @@
     });
   }
 
+  /* ── 3-tier auth config (only salted hashes leave this device) ───── */
+  function cleanAuthConfig(o) {
+    if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+    var salt = typeof o.salt === "string" ? o.salt : "";
+    var masterHash = typeof o.masterHash === "string" ? o.masterHash : "";
+    var editHash = typeof o.editHash === "string" ? o.editHash : "";
+    var updatedAt = Number(o.updatedAt) || 0;
+    if (!salt || !masterHash || !editHash || !updatedAt) return null;
+    return { salt: salt, masterHash: masterHash, editHash: editHash, updatedAt: updatedAt };
+  }
+  function readAuthLocal() {
+    var raw = lsGet(AUTH_LOCAL_KEY);
+    if (!raw) return null;
+    try { return cleanAuthConfig(JSON.parse(raw)); } catch (e) { return null; }
+  }
+  function writeAuthLocal(cfg) {
+    var c = cleanAuthConfig(cfg);
+    if (!c) return false;
+    return lsSet(AUTH_LOCAL_KEY, JSON.stringify(c));
+  }
+  function setAuthPending(v) {
+    if (v) lsSet(AUTH_PENDING_KEY, "1");
+    else lsDel(AUTH_PENDING_KEY);
+  }
+  function authPush(cfg, cb) {
+    var c = cleanAuthConfig(cfg);
+    if (!c) { if (cb) cb(false); return; }
+    if (!hasXHR() || !onlineNow()) {
+      setAuthPending(true);
+      if (cb) cb(false);
+      return;
+    }
+    request("PUT", DB_URL + "/" + AUTH_ROOT + ".json", c, function (ok) {
+      if (ok) setAuthPending(false);
+      else setAuthPending(true);
+      if (cb) cb(ok);
+    });
+  }
+  function saveAuthConfig(cfg, cb) {
+    var c = cleanAuthConfig(cfg);
+    if (!c) { if (cb) cb(false); return; }
+    writeAuthLocal(c);
+    setAuthPending(true);
+    authPush(c, cb);
+  }
+  /* Resolve local + remote config. Newest updatedAt wins; local pending
+     offline setup is pushed as soon as the network comes back. */
+  function resolveAuthConfig(cb) {
+    var local = readAuthLocal();
+    var pending = lsGet(AUTH_PENDING_KEY) === "1";
+    var done = function (cfg, info) { try { cb(cfg, info || {}); } catch (e) {} };
+    if (!hasXHR() || !onlineNow()) {
+      done(local, { online: false, remote: false });
+      return;
+    }
+    request("GET", DB_URL + "/" + AUTH_ROOT + ".json", null, function (ok, code, data) {
+      if (!ok) {
+        done(local, { online: false, remote: false });
+        return;
+      }
+      var remote = cleanAuthConfig(data);
+      if (remote && local) {
+        var lt = Number(local.updatedAt) || 0;
+        var rt = Number(remote.updatedAt) || 0;
+        if (lt > rt || (pending && lt >= rt)) {
+          writeAuthLocal(local);
+          authPush(local, function (ok2) { done(local, { online: ok2, remote: true, pushed: ok2 }); });
+          return;
+        }
+        writeAuthLocal(remote);
+        setAuthPending(false);
+        done(remote, { online: true, remote: true });
+        return;
+      }
+      if (remote) {
+        writeAuthLocal(remote);
+        setAuthPending(false);
+        done(remote, { online: true, remote: true });
+        return;
+      }
+      if (local) {
+        writeAuthLocal(local);
+        authPush(local, function (ok2) { done(local, { online: ok2, remote: false, pushed: ok2 }); });
+        return;
+      }
+      done(null, { online: true, remote: false });
+    });
+  }
+  function flushAuthPending() {
+    if (lsGet(AUTH_PENDING_KEY) !== "1") return;
+    var c = readAuthLocal();
+    if (c) authPush(c);
+  }
+
+  /* ── owner-only access logs: Firebase + local cache + offline queue ── */
+  function readLogArray(key) {
+    var raw = lsGet(key);
+    if (!raw) return [];
+    try {
+      var o = JSON.parse(raw);
+      return Array.isArray(o) ? o : [];
+    } catch (e) { return []; }
+  }
+  function writeLogArray(key, arr) {
+    try { lsSet(key, JSON.stringify((arr || []).slice(0, 200))); } catch (e) {}
+  }
+  function cleanLogEntry(entry) {
+    if (!entry || typeof entry !== "object") return null;
+    var type = String(entry.type || "");
+    if (!type) return null;
+    var e = {
+      id: String(entry.id || ""),
+      type: type,
+      at: Number(entry.at) || Date.now(),
+      role: String(entry.role || "public").slice(0, 16),
+      device: String(entry.device || "").slice(0, 80)
+    };
+    if (entry.deviceName) e.deviceName = String(entry.deviceName).slice(0, 80);
+    if (entry.code) e.code = String(entry.code).slice(0, 80);
+    if (entry.name) e.name = String(entry.name).slice(0, 160);
+    if (entry.which) e.which = String(entry.which).slice(0, 8);
+    return e;
+  }
+  function mergeLogs(a, b) {
+    var map = {}, out = [];
+    (a || []).concat(b || []).forEach(function (e) {
+      var c = cleanLogEntry(e);
+      if (!c || !c.id) return;
+      var prev = map[c.id];
+      if (!prev) { map[c.id] = c; out.push(c); }
+      else if ((c.at || 0) > (prev.at || 0)) { map[c.id] = c; }
+    });
+    out.sort(function (x, y) { return (y.at || 0) - (x.at || 0); });
+    return out.slice(0, 200);
+  }
+  function logsObjectToArray(data) {
+    var out = [];
+    if (!data || typeof data !== "object") return out;
+    Object.keys(data).forEach(function (k) {
+      var e = cleanLogEntry(data[k]);
+      if (!e) return;
+      if (!e.id) e.id = k;
+      out.push(e);
+    });
+    return out;
+  }
+  function drainLogWaiters(ok) {
+    var w = logFlushWaiters;
+    logFlushWaiters = [];
+    for (var i = 0; i < w.length; i++) { try { w[i](ok); } catch (e) {} }
+  }
+  function flushLogs(cb) {
+    if (cb) logFlushWaiters.push(cb);
+    if (logFlushing) return;
+    if (!started || !hasXHR() || !onlineNow()) { drainLogWaiters(false); return; }
+    var clearPending = lsGet(LOG_CLEAR_PENDING_KEY) === "1";
+    var queue = readLogArray(LOG_QUEUE_KEY);
+    if (!clearPending && !queue.length) { drainLogWaiters(true); return; }
+    logFlushing = true;
+    var done = function (ok) {
+      logFlushing = false;
+      drainLogWaiters(ok);
+    };
+    var sendQueue = function () {
+      var q = readLogArray(LOG_QUEUE_KEY);
+      if (!q.length) { done(true); return; }
+      var first = cleanLogEntry(q[0]);
+      if (!first) { writeLogArray(LOG_QUEUE_KEY, q.slice(1)); sendQueue(); return; }
+      if (!first.id) {
+        first.id = "lg_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+        q[0] = first;
+        writeLogArray(LOG_QUEUE_KEY, q);
+      }
+      request("POST", DB_URL + "/" + LOG_ROOT + ".json", first, function (ok) {
+        if (!ok) { done(false); return; }
+        var q2 = readLogArray(LOG_QUEUE_KEY).filter(function (x) { return x && x.id !== first.id; });
+        writeLogArray(LOG_QUEUE_KEY, q2);
+        sendQueue();
+      });
+    };
+    if (clearPending) {
+      request("DELETE", DB_URL + "/" + LOG_ROOT + ".json", null, function (ok) {
+        if (!ok) { done(false); return; }
+        lsDel(LOG_CLEAR_PENDING_KEY);
+        sendQueue();
+      });
+    } else {
+      sendQueue();
+    }
+  }
+  function appendLog(entry, cb) {
+    var e = cleanLogEntry(entry);
+    if (!e) { if (cb) cb(false); return null; }
+    if (!e.id) e.id = "lg_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+    e.at = e.at || Date.now();
+    writeLogArray(LOG_CACHE_KEY, mergeLogs([e], readLogArray(LOG_CACHE_KEY)));
+    var q = readLogArray(LOG_QUEUE_KEY);
+    var exists = false;
+    for (var i = 0; i < q.length; i++) { if (q[i] && q[i].id === e.id) { exists = true; break; } }
+    if (!exists) { q.push(e); writeLogArray(LOG_QUEUE_KEY, q); }
+    flushLogs(cb);
+    return e;
+  }
+  function getLogs(cb) {
+    var local = readLogArray(LOG_CACHE_KEY);
+    if (!hasXHR() || !onlineNow()) {
+      if (cb) cb(local.slice(0, 200), { online: false });
+      return;
+    }
+    var doGet = function () {
+      request("GET", DB_URL + "/" + LOG_ROOT + ".json", null, function (ok, code, data) {
+        if (!ok) {
+          if (cb) cb(readLogArray(LOG_CACHE_KEY).slice(0, 200), { online: false });
+          return;
+        }
+        var merged = mergeLogs(logsObjectToArray(data), readLogArray(LOG_QUEUE_KEY));
+        writeLogArray(LOG_CACHE_KEY, merged);
+        if (cb) cb(merged, { online: true });
+      });
+    };
+    var pendingClear = lsGet(LOG_CLEAR_PENDING_KEY) === "1";
+    if (readLogArray(LOG_QUEUE_KEY).length || pendingClear) flushLogs(function () { doGet(); });
+    else doGet();
+  }
+  function clearLogs(cb) {
+    writeLogArray(LOG_CACHE_KEY, []);
+    writeLogArray(LOG_QUEUE_KEY, []);
+    lsSet(LOG_CLEAR_PENDING_KEY, "1");
+    if (!started || !hasXHR() || !onlineNow()) { if (cb) cb(false); return; }
+    request("DELETE", DB_URL + "/" + LOG_ROOT + ".json", null, function (ok) {
+      if (ok) lsDel(LOG_CLEAR_PENDING_KEY);
+      if (cb) cb(ok);
+    });
+  }
+
   function getStatus() {
     return {
       started: started,
@@ -528,6 +780,14 @@
     getMeta: function () { try { return JSON.parse(JSON.stringify(meta)); } catch (e) { return {}; } },
     encodeKey: encodeKey,
     decodeKey: decodeKey,
+    resolveAuthConfig: resolveAuthConfig,
+    saveAuthConfig: saveAuthConfig,
+    authLocalGet: readAuthLocal,
+    flushAuthPending: flushAuthPending,
+    appendLog: appendLog,
+    getLogs: getLogs,
+    clearLogs: clearLogs,
+    flushLogs: function (cb) { flushLogs(cb); },
     dbUrl: DB_URL
   };
 })();
