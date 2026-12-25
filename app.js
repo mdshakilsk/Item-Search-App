@@ -1,4 +1,4 @@
-/* আইটেম সার্চ — static offline mini-app (no backend, no network, no external scripts).
+/* SHINSUNG — static offline mini-app (no backend, no network, no external scripts).
    Ported faithfully from the user's Muse export (App.tsx, StandardPrint.tsx,
    theme.css, itemImages.ts, server actions). All visible digits are ASCII 0-9. */
 (function () {
@@ -4208,7 +4208,7 @@
     BACKUP_PREFIXES.forEach(function (p) {
       lsKeysWithPrefix(p).forEach(function (k) { var v = lsGetRaw(k); if (v != null) keys[k] = v; });
     });
-    var data = { app: "আইটেম সার্চ", kind: "aaittem-saarc-backup", version: 1, exportedAt: new Date().toISOString(), keys: keys };
+    var data = { app: "SHINSUNG", kind: "aaittem-saarc-backup", version: 1, exportedAt: new Date().toISOString(), keys: keys };
     var count = Object.keys(keys).length;
     var blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     var url = URL.createObjectURL(blob);
@@ -6827,6 +6827,16 @@
      anywhere on the splash — or the pill — unlocks and plays the sound WITHOUT
      skipping the intro. Every close/skip pauses and rewinds the audio so it
      can never bleed onto Home.
+     #11879 — TAP-ANYWHERE SOUND HARDENING: audio.currentTime is only written
+     once readyState >= 1 (iOS Safari silently fails when seeking at readyState 0);
+     a lightweight Web Audio API fallback (AudioContext / webkitAudioContext)
+     decodes the EXACT same inline base64 MP3 (window.__SHINSUNG_INTRO_AUDIO__,
+     zero extra asset, zero network) into an AudioBuffer at splash init and plays
+     it synchronously inside the first gesture whenever <audio>.play() is blocked
+     or rejected — so the first tap anywhere on the splash always makes sound on
+     iPhone Safari / WKWebView without skipping. <audio> and Web Audio never sound
+     at the same time; both stop cleanly on close() and on the 🔊 pill mute toggle
+     (which toggles whichever backend is active).
      #10181 — SEAMLESS REVEAL: the splash ground is the same dark navy as Home
      (radial #0b1d3a → #071225); on close the splash dissolves (opacity 0,
      scale 1.04, 0.55s) while #app materialises (opacity 0→1, scale .985→1,
@@ -6837,6 +6847,7 @@
   var INTRO_FADE_MS = 600;      /* matches the .intro-splash 0.55s dissolve + 50ms margin (#10181) */
   var INTRO_AUDIO_VOLUME = 0.9; /* #10211 — sound ALWAYS ON by default, loud & clear */
   var introAudioRef = null;     /* last Audio element (debug hook only) */
+  var introSoundRef = null;     /* #11879 — live intro sound state (audio + Web Audio fallback) debug hook */
   function introArtSrc() {
     try {
       var inlineArt = window.__SHINSUNG_INTRO_ART__;
@@ -6901,6 +6912,10 @@
     var skipBtn = overlay.querySelector ? overlay.querySelector("#intro-skip") : null;
     var done = false, hold = null, safety = null;
     var audio = null, soundOn = false, blocked = false, userMuted = false, unlockTries = 0;
+    var playSeq = 0;              /* #11006/#11879 — every play attempt owns a seq */
+    var activeBackend = "";       /* #11879 — "audio" | "wa" | "": only ONE backend sounds at a time */
+    var audioRejected = false;    /* #11879 — true once <audio>.play() actually rejected (not just pending) */
+    var waCtx = null, waBuf = null, waSrc = null;
     if (aSrc && typeof window.Audio === "function") {
       try {
         audio = new window.Audio(aSrc);
@@ -6911,6 +6926,79 @@
         introAudioRef = audio;
       } catch (eA) { audio = null; }
     }
+    /* #11879 — Web Audio API fallback: decode the exact inline base64 MP3 bytes
+       into an AudioBuffer at splash init. On iPhone Safari/WKWebView, resuming
+       the AudioContext + BufferSource.start() synchronously inside the first
+       touch gesture is the reliable path when new Audio(dataURI).play() is
+       blocked, rejects, or the element is not ready yet. */
+    if (aSrc) {
+      try {
+        var WACtx = window.AudioContext || window.webkitAudioContext;
+        if (typeof WACtx === "function" && typeof window.atob === "function") {
+          waCtx = new WACtx();
+          var waComma = aSrc.indexOf(",");
+          var waB64 = waComma >= 0 ? aSrc.slice(waComma + 1) : "";
+          var waBin = window.atob(waB64);
+          var waBytes = new Uint8Array(waBin.length);
+          for (var wi = 0; wi < waBin.length; wi++) waBytes[wi] = waBin.charCodeAt(wi);
+          var waDone = function (buf) {
+            if (waBuf || done) return;
+            if (buf && buf.duration > 0.3) waBuf = buf;
+            /* decoded after the first tap already claimed the unlock, or the context is
+               already running (autoplay allowed): start Web Audio once. A suspended
+               context (iOS before any gesture) waits for the first tap. */
+            if (waBuf && !soundOn && !userMuted && !done && audioRejected &&
+                (firstTapClaimed || (waCtx && waCtx.state === "running"))) startWA();
+          };
+          var waFail = function () { waBuf = null; };
+          var waDec = waCtx.decodeAudioData(waBytes.buffer, waDone, waFail);
+          if (waDec && typeof waDec.then === "function") waDec.then(waDone, waFail);
+        }
+      } catch (eWA) { waCtx = null; waBuf = null; }
+    }
+    var waAvailable = function () { return !!(waCtx && waBuf); };
+    var stopWA = function () {
+      if (waSrc) {
+        var ws0 = waSrc; waSrc = null;
+        try { ws0.onended = null; } catch (eW1) {}
+        try { ws0.stop(); } catch (eW2) {}
+        try { ws0.disconnect(); } catch (eW3) {}
+      }
+    };
+    var stopAudioOnly = function () {
+      if (audio) { try { audio.pause(); } catch (eAo) {} }
+    };
+    var startWA = function () {
+      if (!waCtx || !waBuf || done) return false;
+      try {
+        if (waCtx.state === "suspended" && typeof waCtx.resume === "function") {
+          try { var wpr = waCtx.resume(); if (wpr && typeof wpr.catch === "function") wpr.catch(function () {}); } catch (eWr) {}
+        }
+        stopAudioOnly();              /* #11879 — never let <audio> and Web Audio sound together */
+        stopWA();
+        playSeq++;                    /* invalidate any pending <audio>.play() attempt */
+        var wdur = (waBuf.duration > 0.3) ? waBuf.duration : (INTRO_HOLD_MS / 1000);
+        var wel = (introNow() - openedAt) / 1000;
+        var wfrom = (wel > 0.05 && wel < wdur - 0.35) ? wel : 0;
+        if (wel >= wdur - 0.35) holdForAudio(wdur); /* little left: play from 0 and hold briefly */
+        var src = waCtx.createBufferSource();
+        src.buffer = waBuf;
+        if (typeof waCtx.createGain === "function") {
+          var wg = waCtx.createGain();
+          wg.gain.value = INTRO_AUDIO_VOLUME;
+          src.connect(wg);
+          wg.connect(waCtx.destination);
+        } else {
+          src.connect(waCtx.destination);
+        }
+        src.onended = function () { if (waSrc === src) { waSrc = null; if (activeBackend === "wa") activeBackend = ""; } };
+        src.start(0, wfrom);
+        waSrc = src;
+        soundOn = true; blocked = false; activeBackend = "wa";
+        setSoundUI("on");
+        return true;
+      } catch (eWs) { return false; }
+    };
     var setSoundUI = function (state) {
       if (!soundBtn) return;
       if (soundBtn.classList) {
@@ -6941,7 +7029,11 @@
       if (markDone !== false) introMarkDone();
       if (hold) { clearTimeout(hold); hold = null; }
       if (safety) { clearTimeout(safety); safety = null; }
-      /* #10133 — the sound stops and rewinds with the splash: never bleeds onto Home. */
+      /* #10133/#11879 — BOTH backends stop and rewind with the splash: never bleeds onto Home. */
+      playSeq++;
+      stopWA();
+      activeBackend = "";
+      soundOn = false;
       if (audio) { try { audio.pause(); audio.currentTime = 0; } catch (eP) {} }
       if (window.removeEventListener) window.removeEventListener("keydown", onKey, true);
       if (root && root.classList) {
@@ -6955,7 +7047,6 @@
         if (root && root.classList && root.classList.remove) root.classList.remove("intro-reveal");
       }, INTRO_FADE_MS);
     };
-    var playSeq = 0;
     var tryPlay = function () {
       if (!audio || done) return;
       var seq = ++playSeq;
@@ -6963,25 +7054,53 @@
         var dur = audioDur();
         var el = (introNow() - openedAt) / 1000;
         var from = (el > 0.05 && el < dur - 0.35) ? el : 0;
-        if (from > 0) { try { audio.currentTime = from; } catch (eT) {} }
+        /* #11879 — never seek before the data is ready: iOS Safari silently fails
+           when currentTime is written at readyState 0. */
+        if (from > 0 && audio.readyState >= 1) { try { audio.currentTime = from; } catch (eT) {} }
         else if (el >= dur - 0.35) holdForAudio(dur); /* little left: replay from 0 and let it finish */
+        if (waSrc) stopWA();          /* #11879 — Web Audio and <audio> never sound together */
         var pr = audio.play();
         if (pr && typeof pr.then === "function") {
           pr.then(function () {
-            if (seq !== playSeq) return; /* a newer attempt owns the state (#11006) */
+            if (seq !== playSeq) { try { audio.pause(); } catch (eStale) {} return; } /* a newer attempt (or Web Audio) owns the state (#11006/#11879) */
             if (done) { try { audio.pause(); audio.currentTime = 0; } catch (eQ) {} return; }
-            soundOn = true; blocked = false; userMuted = false; setSoundUI("on");
+            stopWA();
+            audioRejected = false;
+            soundOn = true; blocked = false; userMuted = false; activeBackend = "audio"; setSoundUI("on");
           }, function () {
             if (seq !== playSeq) return;
             if (done) return;
-            soundOn = false; blocked = true; setSoundUI(userMuted ? "off" : "blocked");
+            soundOn = false; blocked = true; audioRejected = true;
+            /* #11879 — <audio>.play() blocked/rejected → Web Audio takes over if decoded. */
+            if (!userMuted && waCtx && waBuf && startWA()) return;
+            setSoundUI(userMuted ? "off" : "blocked");
           });
         } else {
-          soundOn = true; blocked = false; setSoundUI("on");
+          stopWA();
+          audioRejected = false;
+          soundOn = true; blocked = false; activeBackend = "audio"; setSoundUI("on");
         }
       } catch (e) {
-        soundOn = false; blocked = true; setSoundUI(userMuted ? "off" : "blocked");
+        soundOn = false; blocked = true; audioRejected = true;
+        if (!userMuted && waCtx && waBuf && startWA()) return;
+        setSoundUI(userMuted ? "off" : "blocked");
       }
+    };
+    var unlockSound = function () {
+      if (done || soundOn) return;
+      /* #11879 — resume the AudioContext SYNCHRONOUSLY inside the gesture (iOS
+         only accepts resume + BufferSource.start() in the same gesture task),
+         then pick the reliable backend: Web Audio when <audio>.play() was
+         blocked/rejected or the element is not ready yet (readyState < 1);
+         otherwise HTMLAudio first, whose rejection handler falls back to WA. */
+      if (waCtx && typeof waCtx.resume === "function" && waCtx.state === "suspended") {
+        try { var ure = waCtx.resume(); if (ure && typeof ure.catch === "function") ure.catch(function () {}); } catch (eUr) {}
+      }
+      if (waCtx && waBuf && (blocked || !audio || audio.readyState < 1)) {
+        if (startWA()) return;
+      }
+      if (audio) tryPlay();
+      else if (waCtx && waBuf) startWA();
     };
     var lastSoundAct = 0;
     var onSoundAct = function (e) {
@@ -6989,16 +7108,20 @@
         if (e.stopPropagation) e.stopPropagation(); /* tapping 🔊 never skips the intro */
         if (e.preventDefault) e.preventDefault();
       }
-      if (!audio || done) return;
+      if ((!audio && !waAvailable()) || done) return;
       var now = introNow();
       if (now - lastSoundAct < 400) return;
       lastSoundAct = now;
       if (soundOn) {
-        try { audio.pause(); } catch (eP2) {}
-        soundOn = false; userMuted = true; blocked = false; setSoundUI("off");
+        /* #11879 — mute: stop whichever backend is playing (never bleeds onto Home) */
+        playSeq++;
+        stopWA();
+        if (audio) { try { audio.pause(); } catch (eP2) {} }
+        soundOn = false; userMuted = true; blocked = false; activeBackend = ""; setSoundUI("off");
         return;
       }
-      tryPlay();
+      userMuted = false;
+      unlockSound();
     };
     /* #11006 — the FIRST touch/click anywhere on the splash unlocks the blocked
        intro sound (not only the 🔊 pill). pointerdown/touchstart give the
@@ -7016,7 +7139,8 @@
       return false;
     };
     var claimUnlock = function (e, fromOverlay) {
-      if (done || !audio || userMuted) return false;
+      if (done || userMuted) return false;
+      if (!audio && !waAvailable()) return false;
       if (isControlTarget(e && e.target)) return false;
       var now = introNow();
       if (!firstTapClaimed) {
@@ -7032,7 +7156,7 @@
         if (!fromOverlay && now - lastPlayTry < 60) return true;
         unlockTries++;
         lastPlayTry = now;
-        tryPlay();
+        unlockSound();
       }
       return true;
     };
@@ -7085,6 +7209,16 @@
     /* #10133 — try to start the sound right away (allowed on PC / Android / some
        WebViews; iOS WKWebView rejects it without a gesture → the 🔊 pill appears). */
     if (audio) { blocked = true; tryPlay(); }
+    introSoundRef = function () {
+      return {
+        soundOn: soundOn, blocked: blocked, userMuted: userMuted, backend: activeBackend,
+        audioPaused: audio ? !!audio.paused : null,
+        audioTime: audio ? Math.round(audio.currentTime * 100) / 100 : null,
+        audioReadyState: audio ? audio.readyState : null,
+        waReady: !!(waCtx && waBuf), waState: waCtx ? waCtx.state : null, waPlaying: !!waSrc,
+        firstTapClaimed: firstTapClaimed, unlockTries: unlockTries
+      };
+    };
     return overlay;
   }
 
@@ -7219,6 +7353,7 @@
     introSplashAllowed: introSplashAllowed,
     introAudioSrc: introAudioSrc,
     introAudio: function () { return introAudioRef; },
+    introSound: function () { return introSoundRef ? introSoundRef() : null; },
     langs: function () { return LANG_ORDER.slice(); },
     langMeta: function () { return LANG_META; }
   };

@@ -1,4 +1,4 @@
-/* আইটেম সার্চ — i18n packs (Korean primary + 20 languages underneath).
+/* SHINSUNG — i18n packs (Korean primary + 20 languages underneath).
    Generated file: keys[] and packs[lang][] share the same index order.
    Every visible number uses ASCII 0-9 only. No external URLs, no fetch. */
 window.__AAITTEM_I18N__ = {
