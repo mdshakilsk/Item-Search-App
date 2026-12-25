@@ -4,7 +4,7 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v2"; /* #10488 — refreshed credit color in styles.css */
+var CACHE_NAME = "shinsung-pwa-v3"; /* #11052/#11006 — Firebase live sync, Shakil credit, intro audio unlock */
 var PRECACHE = [
   "./",
   "index.html",
@@ -18,7 +18,8 @@ var PRECACHE = [
   "data/seed.js",
   "data/images.js",
   "data/i18n.js",
-  "data/intro.js"
+  "data/intro.js",
+  "data/sync.js"
 ];
 
 self.addEventListener("install", function (e) {
@@ -46,6 +47,9 @@ self.addEventListener("fetch", function (e) {
   if (!req || req.method !== "GET") return;
   var url;
   try { url = new URL(req.url); } catch (err) { return; }
+  /* Firebase Realtime Database (REST + SSE live stream) is ALWAYS network-only:
+     it must never be cached or answered from the offline shell. */
+  if (url.hostname === "firebasedatabase.app" || /(^|\.)firebasedatabase\.app$/i.test(url.hostname)) return;
   if (url.origin !== self.location.origin) return;
   e.respondWith(
     fetch(req).then(function (res) {

@@ -247,11 +247,17 @@
     try { return JSON.parse(raw); } catch (e) { return null; }
   }
   function lsSetRaw(key, value) {
-    try { window.localStorage.setItem(key, value); return true; }
+    try { window.localStorage.setItem(key, value); }
     catch (e) { toast(biText("storage.fail")); return false; }
+    /* Live cloud sync: every user edit is queued for Firebase (data/sync.js). */
+    try { if (window.__AAITTEM_SYNC__ && window.__AAITTEM_SYNC__.notifyLocalSet) window.__AAITTEM_SYNC__.notifyLocalSet(key, String(value)); } catch (e2) {}
+    return true;
   }
   function lsSetJSON(key, value) { return lsSetRaw(key, JSON.stringify(value)); }
-  function lsRemove(key) { try { window.localStorage.removeItem(key); } catch (e) {} }
+  function lsRemove(key) {
+    try { window.localStorage.removeItem(key); } catch (e) {}
+    try { if (window.__AAITTEM_SYNC__ && window.__AAITTEM_SYNC__.notifyLocalRemove) window.__AAITTEM_SYNC__.notifyLocalRemove(key); } catch (e3) {}
+  }
   function lsKeysWithPrefix(prefix) {
     var out = [];
     try {
@@ -1703,7 +1709,7 @@
       '</form>' +
       '<section class="results" id="search-results" hidden></section>' +
       /* #10346 / #10355 — crisp creator credit, Home footer only (never on printed A4 forms) */
-      '<footer class="credit-line home-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">SHINSUNG</span></footer>' +
+      '<footer class="credit-line home-credit">Developed by <b class="credit-name">Shakil</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">SHINSUNG</span></footer>' +
       '</main></div>';
 
     homeEls = {
@@ -3106,6 +3112,99 @@
   }
 
   /* ═══════════════════════════════════════════════════════════════
+     LIVE SYNC — Firebase Realtime Database bridge (data/sync.js)
+     ═══════════════════════════════════════════════════════════════ */
+  var SYNC_UI = { state: "connecting", lastSyncAt: 0, error: "", toastAt: 0 };
+
+  function syncStateEmoji(state) {
+    if (state === "live") return "🟢";
+    if (state === "offline") return "⚪";
+    return "🔄";
+  }
+  function syncStateKey(state) {
+    if (state === "live") return "sync.live";
+    if (state === "offline") return "sync.offline";
+    if (state === "syncing") return "sync.syncing";
+    return "sync.connecting";
+  }
+  function syncBadgeHtml(state) {
+    return '<span class="sync-badge-ico" aria-hidden="true">' + syncStateEmoji(state) + '</span>' + bi(syncStateKey(state));
+  }
+  function syncTimeText(ms) {
+    if (!ms) return "";
+    var d = new Date(ms);
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function syncLastHtml() {
+    return SYNC_UI.lastSyncAt ? bi("sync.last", { t: syncTimeText(SYNC_UI.lastSyncAt) }) : "";
+  }
+  function updateSyncIndicator() {
+    try {
+      if (!$("#dc-sync-card")) return;
+      var dot = $("#sync-dot");
+      if (dot) dot.setAttribute("data-state", SYNC_UI.state);
+      var badge = $("#sync-badge");
+      if (badge) { badge.setAttribute("data-state", SYNC_UI.state); badge.innerHTML = syncBadgeHtml(SYNC_UI.state); }
+      var last = $("#sync-last");
+      if (last) { last.innerHTML = syncLastHtml(); last.hidden = !SYNC_UI.lastSyncAt; }
+    } catch (e) {}
+  }
+  function onSyncStatus(info) {
+    if (!info) return;
+    SYNC_UI.state = info.status || "connecting";
+    if (info.lastSyncAt) SYNC_UI.lastSyncAt = info.lastSyncAt;
+    SYNC_UI.error = info.error || "";
+    updateSyncIndicator();
+  }
+  function isEditingView() {
+    return state.view === "editItem" || state.view === "editStandard" || state.view === "editCheck" || state.view === "newCustom";
+  }
+  function isTypingNow() {
+    try {
+      var ae = document.activeElement;
+      if (!ae) return false;
+      var tag = String(ae.tagName || "").toUpperCase();
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ae.isContentEditable === true;
+    } catch (e) { return false; }
+  }
+  function onSyncRemoteChange() {
+    reloadData();
+    try {
+      if (!isEditingView() && !isTypingNow()) {
+        if (state.view === "detail" && state.detail.id != null && !ITEM_BY_ID.get(state.detail.id)) {
+          state.view = "home"; state.detail.id = null;
+        }
+        var y = window.pageYOffset || 0;
+        render();
+        try { if (window.scrollTo) window.scrollTo(0, y); } catch (e2) {}
+      }
+    } catch (e3) {}
+    var now = introNow();
+    if (now - SYNC_UI.toastAt > 1500) {
+      SYNC_UI.toastAt = now;
+      toast(biText("sync.updated"));
+    }
+    updateSyncIndicator();
+  }
+  function initCloudSync() {
+    var api = window.__AAITTEM_SYNC__;
+    if (!api || typeof api.start !== "function") return;
+    api.start({ prefixes: BACKUP_PREFIXES.slice(), onStatus: onSyncStatus, onRemoteChange: onSyncRemoteChange });
+  }
+  function manualCloudSync() {
+    var api = window.__AAITTEM_SYNC__;
+    if (!api || typeof api.manualSync !== "function") { toast(biText("sync.fail")); return; }
+    toast(biText("sync.syncing"));
+    api.manualSync(function (ok) { toast(biText(ok ? "sync.done" : "sync.fail")); });
+  }
+  function syncTombstoneAll(cb) {
+    var api = window.__AAITTEM_SYNC__;
+    if (!api || typeof api.tombstoneAll !== "function") { if (cb) cb(false); return; }
+    api.tombstoneAll(cb);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
      DATA CENTER
      ═══════════════════════════════════════════════════════════════ */
   function dcFiltered() {
@@ -3156,6 +3255,9 @@
       '</section>';
     } else {
       body = '<section class="dc-pane" id="dc-pane-backup">' +
+        '<div class="dc-tool-card dc-sync-card" id="dc-sync-card"><div class="dc-tool-main"><h3 class="sync-title"><span class="sync-dot" id="sync-dot" data-state="' + attr(SYNC_UI.state) + '" aria-hidden="true"></span>' + bi("sync.title") + '</h3><p>' + bi("sync.desc") + '</p>' +
+          '<p class="sync-status-line"><span class="sync-badge" id="sync-badge" data-state="' + attr(SYNC_UI.state) + '" role="status">' + syncBadgeHtml(SYNC_UI.state) + '</span><span class="sync-last" id="sync-last"' + (SYNC_UI.lastSyncAt ? '' : ' hidden') + '>' + syncLastHtml() + '</span></p></div>' +
+          '<button type="button" class="btn btn-ghost dc-tool-btn" data-action="sync-now">🔄 ' + bi("sync.now") + '</button></div>' +
         '<div class="dc-tool-card"><div class="dc-tool-main"><h3>' + bi("dc.export") + '</h3><p>' + bi("dc.exportDesc") + '</p></div>' +
           '<button type="button" class="btn btn-gold dc-tool-btn" data-action="export-backup">⬇ ' + bi("dc.export") + '</button></div>' +
         '<div class="dc-tool-card"><div class="dc-tool-main"><h3>' + bi("dc.import") + '</h3><p>' + bi("dc.importDesc") + '</p></div>' +
@@ -3166,7 +3268,7 @@
       '</section>';
     }
     /* #10346 / #10355 — subtle creator credit at the bottom of the Data Center (never on printed A4 forms) */
-    var credit = '<footer class="credit-line dc-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
+    var credit = '<footer class="credit-line dc-credit">Developed by <b class="credit-name">Shakil</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
     app.innerHTML = '<main class="page dc-page">' + hero + tabsHtml + saved + body + credit + '</main>';
 
     var search = $("#dc-search");
@@ -3316,6 +3418,9 @@
     BACKUP_PREFIXES.forEach(function (p) {
       lsKeysWithPrefix(p).forEach(function (k) { lsRemove(k); });
     });
+    /* Only reached after the user confirms "맞춤 수정 모두 지우기" — send delete
+       tombstones for every synced key this device knows so the clear reaches all devices. */
+    try { syncTombstoneAll(); } catch (eS) {}
     reloadData();
     state.dc.pane = "items";
     state.dc.side = "standard";
@@ -5678,6 +5783,7 @@
         break;
       case "dc-add": openItemEditor(null, "dataCenter"); break;
       case "export-backup": exportBackup(); break;
+      case "sync-now": manualCloudSync(); break;
       case "import-backup":
         (function () { var inp = $("#import-file"); if (inp) inp.click(); })();
         break;
@@ -5924,8 +6030,10 @@
         if (root && root.classList && root.classList.remove) root.classList.remove("intro-reveal");
       }, INTRO_FADE_MS);
     };
+    var playSeq = 0;
     var tryPlay = function () {
       if (!audio || done) return;
+      var seq = ++playSeq;
       try {
         var dur = audioDur();
         var el = (introNow() - openedAt) / 1000;
@@ -5935,9 +6043,11 @@
         var pr = audio.play();
         if (pr && typeof pr.then === "function") {
           pr.then(function () {
+            if (seq !== playSeq) return; /* a newer attempt owns the state (#11006) */
             if (done) { try { audio.pause(); audio.currentTime = 0; } catch (eQ) {} return; }
             soundOn = true; blocked = false; userMuted = false; setSoundUI("on");
           }, function () {
+            if (seq !== playSeq) return;
             if (done) return;
             soundOn = false; blocked = true; setSoundUI(userMuted ? "off" : "blocked");
           });
@@ -5965,26 +6075,53 @@
       }
       tryPlay();
     };
-    var lastOverlayAct = 0;
+    /* #11006 — the FIRST touch/click anywhere on the splash unlocks the blocked
+       intro sound (not only the 🔊 pill). pointerdown/touchstart give the
+       earliest gesture window; the click/touchend of that same tap retries
+       play() in case the WebView only accepts the later event. That trailing
+       event never skips the splash; a later tap, ✕ Skip, the 🔊 pill and
+       Esc/Enter keep working exactly as before. */
+    var SAME_TAP_MS = 450;
+    var firstTapClaimed = false, firstTapAt = 0, lastPlayTry = 0, lastOverlayAct = 0;
+    var isControlTarget = function (t) {
+      if (!t) return false;
+      if (t === soundBtn || t === skipBtn) return true;
+      if (soundBtn && soundBtn.contains && soundBtn.contains(t)) return true;
+      if (skipBtn && skipBtn.contains && skipBtn.contains(t)) return true;
+      return false;
+    };
+    var claimUnlock = function (e, fromOverlay) {
+      if (done || !audio || userMuted) return false;
+      if (isControlTarget(e && e.target)) return false;
+      var now = introNow();
+      if (!firstTapClaimed) {
+        if (soundOn) return false; /* autoplay already playing → first tap skips as before */
+        firstTapClaimed = true;
+        firstTapAt = now;
+      } else if (now - firstTapAt > SAME_TAP_MS) {
+        return false; /* a later tap → normal skip */
+      }
+      if (!soundOn && unlockTries < 4) {
+        /* pointerdown + touchstart arrive together; the overlay (click/touchend)
+           retry of the same tap is never throttled so it always gets a chance. */
+        if (!fromOverlay && now - lastPlayTry < 60) return true;
+        unlockTries++;
+        lastPlayTry = now;
+        tryPlay();
+      }
+      return true;
+    };
     var onOverlayAct = function (e) {
       if (done) return;
       /* #10181 — cancel the touch gesture's synthetic click: once .is-leaving sets
          pointer-events:none, that click would otherwise land on Home underneath
          (e.g. opening Data Center) straight after the user skipped the intro. */
       if (e && e.type === "touchend" && e.preventDefault) e.preventDefault();
-      var t = e && e.target;
-      if (t && (t === soundBtn || t === skipBtn)) return;
-      if (soundBtn && t && soundBtn.contains && soundBtn.contains(t)) return;
+      if (isControlTarget(e && e.target)) return;
+      if (claimUnlock(e, true)) return;
       var now = introNow();
       if (now - lastOverlayAct < 400) return;
       lastOverlayAct = now;
-      /* #10133 — first tap on the splash while autoplay is blocked turns the sound on
-         instead of skipping; the next tap (or ✕ Skip) skips as usual. */
-      if (audio && blocked && !soundOn && !userMuted && unlockTries < 1) {
-        unlockTries++;
-        tryPlay();
-        return;
-      }
       close(true);
     };
     var onSkipAct = function (e) {
@@ -5995,21 +6132,10 @@
       var k = e && (e.key || e.keyCode);
       if (k === "Escape" || k === "Esc" || k === 27 || k === "Enter" || k === 13 || k === " " || k === "Spacebar" || k === 32) close(true);
     };
-    /* #10211 — sound ALWAYS ON: the very first pointer/touch gesture anywhere on the
-       splash unlocks a blocked autoplay as early as possible (pointerdown fires before
-       click, so the sound starts on the first touch without skipping the intro).
-       It never closes the splash and shares the 400ms throttle with onOverlayAct. */
     var onFirstGesture = function (e) {
       if (done) return;
-      var tg = e && e.target;
-      if (tg && (tg === soundBtn || tg === skipBtn)) return;
-      if (soundBtn && tg && soundBtn.contains && soundBtn.contains(tg)) return;
-      if (!(audio && blocked && !soundOn && !userMuted && unlockTries < 1)) return;
-      var nowG = introNow();
-      if (nowG - lastOverlayAct < 400) return;
-      lastOverlayAct = nowG;
-      unlockTries++;
-      tryPlay();
+      /* Only unlock here — never skip from a raw pointer/touch down. */
+      claimUnlock(e, false);
     };
     overlay.addEventListener("pointerdown", onFirstGesture);
     overlay.addEventListener("touchstart", onFirstGesture);
@@ -6039,6 +6165,8 @@
 
   reloadData();
   render();
+  /* #11052 — Firebase realtime sync starts after the first offline render. */
+  try { initCloudSync(); } catch (eSync) {}
   /* #9884 — Home is already rendered underneath; the splash overlays it. */
   try { initIntroSplash(); } catch (e) {}
 
@@ -6126,6 +6254,15 @@
     L: L,
     openLangSheet: openLangSheet,
     initIntroSplash: initIntroSplash,
+    syncStatus: function () {
+      var a = window.__AAITTEM_SYNC__;
+      var s = (a && typeof a.getStatus === "function") ? a.getStatus() : null;
+      var out = { state: SYNC_UI.state, lastSyncAt: SYNC_UI.lastSyncAt, error: SYNC_UI.error };
+      if (s) Object.keys(s).forEach(function (k) { out[k] = s[k]; });
+      return out;
+    },
+    syncNow: function (cb) { var a = window.__AAITTEM_SYNC__; if (a && a.manualSync) a.manualSync(cb); else if (cb) cb(false); },
+    syncCloud: function () { return window.__AAITTEM_SYNC__ || null; },
     introSplashAllowed: introSplashAllowed,
     introAudioSrc: introAudioSrc,
     introAudio: function () { return introAudioRef; },
