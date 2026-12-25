@@ -629,7 +629,7 @@
 
   /* ── PIN gate / first-time setup / owner forms ──────────────────── */
   function authCreditHtml() {
-    return '<footer class="credit-line dc-credit">Developed by <b class="credit-name">Shakil</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
+    return '<footer class="credit-line dc-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
   }
   function renderAuthShell(innerHtml) {
     var app = $("#app");
@@ -2293,7 +2293,7 @@
       '</form>' +
       '<section class="results" id="search-results" hidden></section>' +
       /* #10346 / #10355 — crisp creator credit, Home footer only (never on printed A4 forms) */
-      '<footer class="credit-line home-credit">Developed by <b class="credit-name">Shakil</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">SHINSUNG</span></footer>' +
+      '<footer class="credit-line home-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">SHINSUNG</span></footer>' +
       '</main></div>';
 
     homeEls = {
@@ -3876,7 +3876,7 @@
         ownerTailHtml +
       '</section>';
     }
-    var credit = '<footer class="credit-line dc-credit">Developed by <b class="credit-name">Shakil</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
+    var credit = '<footer class="credit-line dc-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
     app.innerHTML = '<main class="page dc-page">' + hero + tabsHtml + saved + body + credit + '</main>';
 
     var search = $("#dc-search");

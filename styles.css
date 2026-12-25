@@ -2254,46 +2254,53 @@ html.intro-reveal #app { opacity: 1; transform: scale(1); transition: opacity .5
 @keyframes intro-sound-pulse { 0% { box-shadow: 0 0 0 0 rgba(255, 255, 255, .5); } 70% { box-shadow: 0 0 0 12px rgba(255, 255, 255, 0); } 100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0); } }
 @media (prefers-reduced-motion: reduce) { .intro-sound.is-blocked { animation: none; } }
 
-/* ── 2026-12-25 #10346/#10355/#11052 — "Developed by Shakil" creator credit ──
+/* ── 2026-12-26 #11380/#11391/#11402 — uniform "Developed by SHAKIL" creator credit ──
    Shown only at the bottom of the Home search page (dark navy) and the
    Data Center page (light). NEVER part of the printed A4 성형조건표 (P1) or
-   체크시트 (P2) sheets — hidden in print like everything outside .print-sheet. */
+   체크시트 (P2) sheets — hidden in print like everything outside .print-sheet.
+   The whole line ("SHAKIL", the dot, SHINSUNG / 신성산업㈜) is ONE font:
+   same font-family, font-size, font-weight, letter-spacing and color. */
 .credit-line {
   display: block;
   margin: 0;
   text-align: center;
-  font-family: "Pretendard", var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-family: "Pretendard", "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
   letter-spacing: .08em;
   line-height: 1.35;
   white-space: nowrap;
   -webkit-user-select: none;
   user-select: none;
 }
-.credit-line .credit-name { font-weight: 800; letter-spacing: .12em; }
-.credit-line .credit-dot { opacity: .55; margin: 0 2px; }
+/* #11380/#11391/#11402 — ".credit-name" inherits the parent's exact font:
+   no bold jump, no larger letter-spacing, no separate color. */
+.credit-line .credit-name {
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+}
+.credit-line .credit-dot { opacity: 1; margin: 0 2px; }
 
 .home-page { padding-bottom: 0; }
 .home-credit {
   margin-top: 4px;
   padding: 10px 0 calc(18px + env(safe-area-inset-bottom));
-  color: rgba(222, 232, 248, .72);
+  color: rgba(236, 242, 250, .88);
   text-shadow: 0 1px 2px rgba(0, 0, 0, .25);
 }
-/* #10488/#11052 — "Shakil" is crisp soft white on the dark navy Home (no gold),
+/* #10488/#11052 — crisp soft white on the dark navy Home (no gold),
    and crisp dark slate on light surfaces (Data Center / light Home), no gold. */
-.home-credit .credit-name { color: rgba(236, 242, 250, .88); }
-.home-shell.light .home-credit { color: rgba(28, 43, 38, .64); text-shadow: none; }
-.home-shell.light .home-credit .credit-name { color: #1c2b26; }
+.home-shell.light .home-credit { color: #1c2b26; text-shadow: none; }
 
 .dc-credit {
   margin-top: 18px;
   padding: 12px 0 calc(4px + env(safe-area-inset-bottom));
-  color: #4c6157;
+  color: #1c2b26;
   border-top: 1px solid rgba(93, 113, 102, .18);
 }
-.dc-credit .credit-name { color: #1c2b26; }
 
 @media print {
   .credit-line { display: none !important; }
