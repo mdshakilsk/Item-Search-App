@@ -1,215 +1,46 @@
-<!DOCTYPE html>
-<html lang="bn">
+<!doctype html>
+<html lang="ko" data-wide>
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1d3a">
+  <!-- #10417 — SHINSUNG PWA: installable on iPhone Home Screen, Android, MacBook Dock and Windows Desktop -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="SHINSUNG">
+  <meta name="application-name" content="SHINSUNG">
+  <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
   <title>আইটেম সার্চ</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
-    body {
-      min-height: 100vh;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: linear-gradient(160deg, #07192f 0%, #0c2642 52%, #10323c 100%);
-      color: #f4f7fa;
-      padding: 16px;
-    }
-    .wrap { max-width: 480px; margin: 0 auto; }
-    .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
-    .title { font-size: 20px; font-weight: 800; }
-    .pill {
-      padding: 9px 14px; border-radius: 999px;
-      border: 1px solid rgba(234,185,60,0.6); background: rgba(234,185,60,0.16);
-      color: #eab93c; font-weight: 700; font-size: 14px; cursor: pointer;
-    }
-    .card {
-      background: rgba(20,42,68,0.88); border: 1.5px solid rgba(234,185,60,0.55);
-      border-radius: 22px; padding: 18px;
-    }
-    label { display: block; font-size: 14px; font-weight: 700; margin-bottom: 8px; }
-    input, textarea {
-      width: 100%; border-radius: 12px; border: none;
-      background: #f8fafc; color: #0f172a; padding: 12px 14px;
-      font-size: 16px; font-weight: 600; margin-bottom: 14px;
-    }
-    .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 14px; }
-    .mbtn {
-      height: 40px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.22);
-      background: rgba(255,255,255,0.08); color: #fff; font-weight: 700; font-size: 12px; cursor: pointer;
-    }
-    .mbtn.on { background: #eab93c; color: #08182a; border-color: #eab93c; }
-    .main-btn {
-      width: 100%; height: 52px; border: none; border-radius: 14px;
-      background: #eab93c; color: #08182a; font-size: 17px; font-weight: 800; cursor: pointer;
-    }
-    .msg { margin-top: 10px; font-size: 13px; color: #cbd5e1; text-align: center; }
-    .results { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
-    .res { background: rgba(11,27,46,0.9); border: 1px solid rgba(234,185,60,0.4); border-radius: 14px; padding: 14px; }
-    .res-top { display: flex; justify-content: space-between; font-weight: 800; color: #eab93c; margin-bottom: 6px; }
-    .panel {
-      display: none; margin-top: 14px; background: rgba(10,25,44,0.96);
-      border: 1px solid rgba(234,185,60,0.6); border-radius: 18px; padding: 16px;
-    }
-    .panel.open { display: block; }
-    .row { display: flex; gap: 8px; margin-top: 8px; }
-    .sec-btn {
-      flex: 1; height: 42px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.25);
-      background: rgba(255,255,255,0.1); color: #fff; font-weight: 700; cursor: pointer;
-    }
-  </style>
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="wrap">
-    <div class="top">
-      <div class="title">আইটেম সার্চ</div>
-      <button type="button" class="pill" id="toggleDc">+ ডেটা সেন্টার</button>
-    </div>
-
-    <div class="card">
-      <label for="q">আইটেম নম্বর</label>
-      <input id="q" type="text" placeholder="যেমন 31A34-025 (খালি রাখলেও সব দেখাবে)" />
-      <label>মেশিন নম্বর (71–90호기)</label>
-      <div class="grid" id="machines"></div>
-      <button type="button" class="main-btn" id="doSearch">সার্চ করুন</button>
-      <div class="msg" id="msg">মোট সংরক্ষিত আইটেম: 0টি</div>
-    </div>
-
-    <div class="panel" id="dcPanel">
-      <label>JSON ফাইল ইমপোর্ট (.json)</label>
-      <input id="jsonFile" type="file" accept=".json,application/json" style="background:#153152;color:#fff" />
-      <label>অথবা দ্রুত নতুন আইটেম যোগ করুন</label>
-      <input id="newCode" type="text" placeholder="আইটেম নম্বর (যেমন 31A34-099)" />
-      <input id="newMach" type="text" placeholder="মেশিন (যেমন 71)" />
-      <input id="newName" type="text" placeholder="নাম / নোট" />
-      <div class="row">
-        <button type="button" class="main-btn" id="saveItem">সেভ করুন</button>
-        <button type="button" class="sec-btn" id="closeDc">বন্ধ করুন</button>
-      </div>
-    </div>
-
-    <div class="results" id="results"></div>
-  </div>
-
+  <div id="app"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="modal-root"></div>
+  <div id="zoom-root"></div>
+  <script src="data/seed.js"></script>
+  <script src="data/images.js"></script>
+  <script src="data/i18n.js"></script>
+  <script src="data/intro.js"></script>
+  <script src="app.js"></script>
   <script>
+    /* #10417 — SHINSUNG PWA: register the service worker only on a secure
+       https: host or localhost (standalone web deployment). Inside Pickle's
+       sandboxed mini-app WebView (file:// / custom scheme) nothing is registered,
+       so the app keeps working exactly as before. */
     (function () {
-      const KEY = "saarc_items_v2";
-      let selectedMachine = "";
-      let items = [];
-
-      function load() {
-        try {
-          const d = JSON.parse(localStorage.getItem(KEY) || "null");
-          if (Array.isArray(d) && d.length) return d;
-        } catch (e) {}
-        return [
-          { code: "31A34-025", machine: "71", name: "ডেমো আইটেম" },
-          { code: "31A34-026", machine: "72", name: "টেস্ট আইটেম" }
-        ];
-      }
-
-      function save() {
-        try { localStorage.setItem(KEY, JSON.stringify(items)); } catch (e) {}
-        updateStatus();
-      }
-
-      function updateStatus() {
-        document.getElementById("msg").textContent = "মোট সংরক্ষিত আইটেম: " + items.length + "টি";
-      }
-
-      function renderMachines() {
-        const box = document.getElementById("machines");
-        box.innerHTML = "";
-        for (let i = 71; i <= 90; i++) {
-          const m = String(i);
-          const b = document.createElement("button");
-          b.type = "button";
-          b.className = "mbtn" + (selectedMachine === m ? " on" : "");
-          b.textContent = m + "호기";
-          b.addEventListener("click", function () {
-            selectedMachine = selectedMachine === m ? "" : m;
-            renderMachines();
-            search();
+      try {
+        var h = String(location.hostname || "");
+        var secure = location.protocol === "https:" || h === "localhost" || h === "127.0.0.1";
+        if (secure && "serviceWorker" in navigator) {
+          window.addEventListener("load", function () {
+            try { navigator.serviceWorker.register("sw.js").catch(function () {}); } catch (e) {}
           });
-          box.appendChild(b);
         }
-      }
-
-      function esc(s) {
-        return String(s || "").replace(/[&<>"']/g, function (c) {
-          return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
-        });
-      }
-
-      function search() {
-        const q = document.getElementById("q").value.trim().toLowerCase();
-        const out = document.getElementById("results");
-        const list = items.filter(function (it) {
-          const okQ = !q || (it.code || "").toLowerCase().includes(q) || (it.name || "").toLowerCase().includes(q);
-          const okM = !selectedMachine || String(it.machine || "") === selectedMachine;
-          return okQ && okM;
-        }).slice(0, 30);
-
-        if (!list.length) {
-          out.innerHTML = '<div class="res">কোনো আইটেম পাওয়া যায়নি।</div>';
-          return;
-        }
-        out.innerHTML = list.map(function (it) {
-          return '<div class="res"><div class="res-top"><span>' + esc(it.code) + '</span><span>' + esc(it.machine || "-") + '호기</span></div><div>' + esc(it.name || "-") + '</div></div>';
-        }).join("");
-      }
-
-      document.getElementById("toggleDc").addEventListener("click", function () {
-        document.getElementById("dcPanel").classList.toggle("open");
-      });
-      document.getElementById("closeDc").addEventListener("click", function () {
-        document.getElementById("dcPanel").classList.remove("open");
-      });
-      document.getElementById("doSearch").addEventListener("click", search);
-      document.getElementById("q").addEventListener("input", search);
-
-      document.getElementById("saveItem").addEventListener("click", function () {
-        const code = document.getElementById("newCode").value.trim();
-        if (!code) { alert("আইটেম নম্বর দিন"); return; }
-        items.unshift({
-          code: code,
-          machine: document.getElementById("newMach").value.replace(/\D/g, ""),
-          name: document.getElementById("newName").value.trim() || "নতুন আইটেম"
-        });
-        save();
-        search();
-        alert("সেভ হয়েছে");
-      });
-
-      document.getElementById("jsonFile").addEventListener("change", function (e) {
-        const f = e.target.files && e.target.files[0];
-        if (!f) return;
-        const r = new FileReader();
-        r.onload = function () {
-          try {
-            const parsed = JSON.parse(String(r.result || "[]"));
-            const arr = Array.isArray(parsed) ? parsed : (parsed.items || parsed.data || []);
-            const mapped = arr.map(function (x) {
-              return {
-                code: String(x.code || x.itemNo || x.item_no || x.id || "N/A"),
-                machine: String(x.machine || x.machineNo || x.machine_no || "").replace(/\D/g, ""),
-                name: String(x.name || x.itemName || x.title || x.note || "-")
-              };
-            });
-            items = mapped.concat(items);
-            save();
-            search();
-            alert(mapped.length + "টি আইটেম যুক্ত হয়েছে");
-          } catch (err) {
-            alert("JSON ফাইল পড়া যায়নি");
-          }
-        };
-        r.readAsText(f);
-      });
-
-      items = load();
-      renderMachines();
-      save();
-      search();
+      } catch (e) {}
     })();
   </script>
 </body>

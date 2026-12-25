@@ -1,0 +1,6135 @@
+/* আইটেম সার্চ — static offline mini-app (no backend, no network, no external scripts).
+   Ported faithfully from the user's Muse export (App.tsx, StandardPrint.tsx,
+   theme.css, itemImages.ts, server actions). All visible digits are ASCII 0-9. */
+(function () {
+  "use strict";
+
+  var SEED = window.__ITEM_SEARCH_SEED__ || { items: [], standards: {}, machineFactor: {} };
+  var MACHINES = [];
+  for (var mi = 0; mi < 20; mi++) MACHINES.push(71 + mi);
+
+  /* ── Official 설비명 mapping for the 71–90호기 machines (verbatim from
+     the user, 2026-12-24). Both Page 1 (성형조건표) and Page 2
+     (월 공정 자주 검사 체크 시트) show the equipment name of the active
+     machine number. ── */
+  function machineEquipName(num) {
+    if (num === null || num === undefined || num === "") return "";
+    var n = Math.round(Number(num));
+    if (!isFinite(n)) return "";
+    if (n === 71 || n === 72) return "신창기계 3000CC";
+    if (n >= 73 && n <= 80) return "성진기계 3000CC";
+    if (n >= 81 && n <= 85) return "대원기계";
+    if (n === 86 || n === 87) return "신창기계 3000CC";
+    if (n === 88 || n === 89) return "대원기계 3000CC";
+    if (n === 90) return "성진 ENG 3000CC";
+    return "";
+  }
+  function machineEquipDisplay(num) {
+    var name = machineEquipName(num);
+    if (!name) return "";
+    return name + " (" + Math.round(Number(num)) + "호기)";
+  }
+  function isValidMachineNo(num) {
+    if (num === null || num === undefined || num === "") return false;
+    var n = Number(num);
+    return isFinite(n) && Math.round(n) === n && n >= 71 && n <= 90 && !!machineEquipName(n);
+  }
+  /* Active machine precedence: the machine explicitly passed for this sheet →
+     the machine picked from the sheet's own 71–90호기 dropdown
+     (check_machine:<id>) → the machine selected during search (detail / home)
+     → the item's own machine (recorded machine keys, then its machine range). */
+  function resolveActiveMachine(item, preferred) {
+    var cands = [preferred];
+    if (item && item.id != null) {
+      var saved = lsGetJSON("check_machine:" + item.id);
+      if (saved) cands.push(saved.m != null ? saved.m : saved.value);
+    }
+    cands.push(state && state.detail ? state.detail.machine : 0);
+    cands.push(state && state.home ? state.home.machine : 0);
+    for (var i = 0; i < cands.length; i++) {
+      if (isValidMachineNo(cands[i])) return Math.round(Number(cands[i]));
+    }
+    if (item) {
+      var keys = (item.machines && typeof item.machines === "object") ? Object.keys(item.machines) : [];
+      keys.sort(function (a, b) { return Number(a) - Number(b); });
+      for (var k = 0; k < keys.length; k++) if (isValidMachineNo(keys[k])) return Math.round(Number(keys[k]));
+      var rng = Array.isArray(item.machineRange) ? item.machineRange : [];
+      for (var r = 0; r < rng.length; r++) if (isValidMachineNo(rng[r])) return Math.round(Number(rng[r]));
+    }
+    return 0;
+  }
+  /* Swaging (스웨징) standards carry their own equipment name (자동스웨징기);
+     only 성형 (injection) standards follow the 71–90호기 machine mapping. */
+  function isInjectionEquipContext(item, fields) {
+    var pn = fields && fields.processName != null ? String(fields.processName).trim() : "";
+    if (!pn && item && item.id != null) {
+      var std = getStandard(item.id);
+      pn = (std && std.fields && std.fields.processName != null) ? String(std.fields.processName).trim() : "";
+    }
+    return !pn || pn.indexOf("성형") >= 0;
+  }
+  var MACHINE_FACTOR = SEED.machineFactor || {};
+  var FONT_SANS = '"Hind Siliguri", "Noto Sans Bengali", "Noto Sans KR", system-ui, sans-serif';
+
+  /* ── Bengali digit guard: never render Bengali numerals in the UI ── */
+  var BN_DIGIT_RE = /[\u09E6-\u09EF]/g;
+  function asciiDigits(v) {
+    return String(v == null ? "" : v).replace(BN_DIGIT_RE, function (d) {
+      return String(d.charCodeAt(0) - 0x09E6);
+    });
+  }
+
+  var $ = function (sel, root) { return (root || document).querySelector(sel); };
+  var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
+
+  function esc(v) {
+    return asciiDigits(v == null ? "" : v)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function attr(v) { return esc(v); }
+  function clean(v) { return String(v == null ? "" : v).replace(/\\n/g, " ").trim(); }
+
+  /* ── i18n: Korean primary on top, selected language underneath ── */
+  var I18N = window.__AAITTEM_I18N__ || { order: ["ko"], langs: {}, packs: {}, defaultLang: "bn" };
+  var LANG_ORDER = I18N.order || ["ko"];
+  var LANG_META = I18N.langs || {};
+  var PACKS = {};
+  (function () {
+    var keys = I18N.keys || [];
+    LANG_ORDER.forEach(function (code) {
+      var arr = (I18N.packs && I18N.packs[code]) || [];
+      var map = {};
+      for (var i = 0; i < keys.length; i++) map[keys[i]] = arr[i] == null ? "" : String(arr[i]);
+      PACKS[code] = map;
+    });
+  })();
+  var UI_LANG_KEY = "ui_lang";
+  var uiLang = (I18N.defaultLang && PACKS[I18N.defaultLang]) ? I18N.defaultLang : "ko";
+  (function () {
+    var saved = null;
+    try { saved = window.localStorage.getItem(UI_LANG_KEY); } catch (e) {}
+    if (saved && PACKS[saved]) uiLang = saved; /* read only — never written on page load */
+  })();
+
+  function langCode() { return uiLang; }
+  function packOf(code) { return PACKS[code] || {}; }
+  function fmtParams(text, params) {
+    var s = String(text == null ? "" : text);
+    if (!params) return s;
+    return s.replace(/\{(\w+)\}/g, function (m, k) { return params[k] != null ? String(params[k]) : m; });
+  }
+  function K(key, params) { return fmtParams(packOf("ko")[key] || "", params); }
+  function L(key, params) {
+    if (uiLang === "ko") return "";
+    var v = packOf(uiLang)[key];
+    return fmtParams(v == null ? "" : v, params);
+  }
+  /* Bilingual HTML: Korean line on top, selected language below (hidden for Korean-only). */
+  function bi(key, params) {
+    var ko = K(key, params) || L(key, params);
+    var sub = L(key, params);
+    var out = '<span class="bi"><span class="bi-ko">' + esc(ko) + '</span>';
+    if (sub && sub !== ko) out += '<span class="bi-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>';
+    return out + '</span>';
+  }
+  /* Plain-text bilingual for aria-label, title, placeholder and toast. */
+  function biText(key, params) {
+    var ko = K(key, params);
+    var sub = L(key, params);
+    if (!ko) return sub;
+    return (sub && sub !== ko) ? (ko + " · " + sub) : ko;
+  }
+  function langPillHtml(compact) {
+    var m = LANG_META[uiLang] || { flag: "🌐", native: uiLang };
+    return '<button type="button" class="lang-pill' + (compact ? " lang-pill-sm" : "") + '" data-action="open-lang" aria-label="' + attr(biText("lang.openAria")) + '" title="' + attr(biText("lang.openAria")) + '">' +
+      '<span class="lang-globe" aria-hidden="true">🌐</span>' +
+      '<span class="lang-flag" aria-hidden="true">' + esc(m.flag || "") + '</span>' +
+      '<span class="lang-name">' + esc(m.native || uiLang) + '</span>' +
+      '<span class="lang-caret" aria-hidden="true">▾</span></button>';
+  }
+  function openLangSheet() {
+    var root = $("#modal-root");
+    if (!root) return;
+    var rows = LANG_ORDER.map(function (code) {
+      var m = LANG_META[code] || {};
+      var on = code === uiLang;
+      return '<button type="button" class="lang-opt" data-lang-pick="' + attr(code) + '" role="option" aria-selected="' + (on ? "true" : "false") + '">' +
+        '<span class="lang-opt-flag" aria-hidden="true">' + esc(m.flag || "") + '</span>' +
+        '<span class="lang-opt-main"><span class="lang-opt-native" lang="' + attr(code) + '" dir="auto">' + esc(m.native || code) + '</span>' +
+        '<span class="lang-opt-en">' + esc(m.english || "") + '</span></span>' +
+        (on ? '<span class="lang-opt-check" aria-hidden="true">✓</span>' : '') + '</button>';
+    }).join("");
+    root.innerHTML = '<div class="modal-backdrop lang-backdrop" id="lang-backdrop"><div class="modal lang-modal" role="dialog" aria-modal="true" aria-labelledby="lang-title">' +
+      '<div class="lang-head"><h3 id="lang-title">' + bi("lang.title") + '</h3>' +
+      '<button type="button" class="lang-close" id="lang-close" data-action="close-lang" aria-label="' + attr(biText("lang.close")) + '">× ' + esc(K("lang.close")) + '</button></div>' +
+      '<p class="lang-note">' + bi("lang.note") + '</p>' +
+      '<div class="lang-list" role="listbox" aria-label="' + attr(K("lang.title")) + '">' + rows + '</div></div></div>';
+    var bd = $("#lang-backdrop");
+    if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "lang-backdrop") root.innerHTML = ""; });
+  }
+  function closeLangSheet() { var root = $("#modal-root"); if (root) root.innerHTML = ""; }
+  function pickLang(code) {
+    if (!PACKS[code]) return;
+    uiLang = code;
+    lsSetRaw(UI_LANG_KEY, code); /* written ONLY on an explicit language pick */
+    closeLangSheet();
+    try { document.documentElement.setAttribute("lang", code); } catch (e) {}
+    var y = window.pageYOffset || 0;
+    render();
+    try { if (window.scrollTo) window.scrollTo(0, y); } catch (e) {}
+  }
+
+  function highlightHtml(text, query) {
+    var t = String(text == null ? "" : text);
+    var q = String(query || "").trim();
+    if (!q) return esc(t);
+    var lower = t.toLowerCase();
+    var needle = q.toLowerCase();
+    var out = "";
+    var i = 0;
+    for (;;) {
+      var idx = lower.indexOf(needle, i);
+      if (idx === -1) { out += esc(t.slice(i)); break; }
+      if (idx > i) out += esc(t.slice(i, idx));
+      out += "<mark>" + esc(t.slice(idx, idx + needle.length)) + "</mark>";
+      i = idx + needle.length;
+    }
+    return out;
+  }
+
+  function formatDate(iso) {
+    if (!iso) return "";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return asciiDigits(iso);
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+
+  /* Strip machine range labels (e.g. 81호~90호 / 71호-80호 / (71-80) / 81~90) from displayed text. */
+  function stripRangeLabel(text) {
+    var s = String(text || "");
+    s = s.replace(/\(?\s*\d{2,3}\s*호\s*[~\-–]\s*\d{2,3}\s*호\s*\)?/g, " ");
+    s = s.replace(/\(\s*\d{2,3}\s*(?:호\s*)?[~\-–]\s*\d{2,3}\s*(?:호기?)?\s*\)/g, " ");
+    s = s.replace(/(^|[\s(])\d{2,3}\s*[~\-–]\s*\d{2,3}(?=\s*(?:\.xlsx)?\s*$|\s*\))/g, "$1");
+    return s.replace(/\s+/g, " ").replace(/\s+\./g, ".").trim();
+  }
+
+  function shortSource(source) {
+    var s = String(source || "");
+    var m = s.match(/^(.+?)(?:실작업표준ING|작업 조건 관리표)\s*(.+?)\s*\.xlsx$/i);
+    var name = m ? (m[1] + " " + m[2]) : s.replace(/\.xlsx$/i, "");
+    name = stripRangeLabel(name);
+    return name.replace(/^[\s\-–~·()]+|[\s\-–~·()]+$/g, "");
+  }
+
+  function displaySourceFile(source) {
+    return stripRangeLabel(source) || String(source || "");
+  }
+
+  function itemImageUrl(file) {
+    var f = String(file || "");
+    if (f.indexOf("data:") === 0) return f;
+    var map = window.__ITEM_IMAGES__ || {};
+    return map[f] || "";
+  }
+  function standardOriginalUrl() {
+    return window.__STANDARD_2520431__ || "";
+  }
+
+  /* ── storage (per-item keys only; written only on user actions) ── */
+  function lsGetRaw(key) {
+    try { return window.localStorage.getItem(key); } catch (e) { return null; }
+  }
+  function lsGetJSON(key) {
+    var raw = lsGetRaw(key);
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (e) { return null; }
+  }
+  function lsSetRaw(key, value) {
+    try { window.localStorage.setItem(key, value); return true; }
+    catch (e) { toast(biText("storage.fail")); return false; }
+  }
+  function lsSetJSON(key, value) { return lsSetRaw(key, JSON.stringify(value)); }
+  function lsRemove(key) { try { window.localStorage.removeItem(key); } catch (e) {} }
+  function lsKeysWithPrefix(prefix) {
+    var out = [];
+    try {
+      for (var i = 0; i < window.localStorage.length; i++) {
+        var k = window.localStorage.key(i);
+        if (k && k.indexOf(prefix) === 0) out.push(k);
+      }
+    } catch (e) {}
+    return out;
+  }
+
+  /* ── runtime data ─────────────────────────────────────────────── */
+  var ITEMS = [];
+  var ITEM_BY_ID = new Map();
+  var ALL_MACHINE_ROWS = [];
+  var SEARCH_TEXT_CACHE = new Map();
+  var COUNTERPART_CACHE = new Map();
+  var SOURCE_MOLD_BY_ID = new Map();   /* mold number inside the item's source workbook */
+  var FAMILY_MOLD_BY_ID = new Map();   /* mold number inside the item's family in that workbook */
+
+  function normalizeItem(raw) {
+    return {
+      id: Number(raw.id),
+      source: raw.source || "",
+      sheet: raw.sheet || "",
+      code: raw.code || "",
+      name: raw.name || "",
+      rubber: raw.rubber || "",
+      cv: raw.cv || "",
+      car: raw.car || "",
+      client: raw.client || "",
+      grid: Array.isArray(raw.grid) ? raw.grid.map(function (r) { return Array.isArray(r) ? r.slice() : []; }) : [],
+      images: Array.isArray(raw.images) ? raw.images.slice() : [],
+      note: raw.note || "",
+      extraFields: Array.isArray(raw.extraFields) ? raw.extraFields.map(function (f) { return { label: (f && f.label) || "", value: (f && f.value) || "" }; }) : [],
+      machines: raw.machines && typeof raw.machines === "object" && !Array.isArray(raw.machines) ? Object.assign({}, raw.machines) : {},
+      machineRange: Array.isArray(raw.machineRange) ? raw.machineRange.slice() : [],
+      isUserAdded: !!raw.isUserAdded,
+      moldNo: raw.moldNo != null && raw.moldNo !== "" && isFinite(Number(raw.moldNo)) ? Number(raw.moldNo) : null,
+      updatedAt: raw.updatedAt || ""
+    };
+  }
+
+  function reloadData() {
+    var map = new Map();
+    (SEED.items || []).forEach(function (s) { map.set(Number(s.id), normalizeItem(s)); });
+    lsKeysWithPrefix("user_items:").forEach(function (key) {
+      var raw = lsGetJSON(key);
+      if (raw && raw.id != null) map.set(Number(raw.id), normalizeItem(Object.assign({}, raw, { isUserAdded: true })));
+    });
+    lsKeysWithPrefix("item_patch:").forEach(function (key) {
+      var id = Number(key.slice("item_patch:".length));
+      var patch = lsGetJSON(key);
+      if (!patch || !map.has(id)) return;
+      var base = map.get(id);
+      var merged = Object.assign({}, base);
+      ["code", "name", "rubber", "cv", "car", "client", "sheet", "source", "note", "updatedAt"].forEach(function (k) {
+        if (Object.prototype.hasOwnProperty.call(patch, k)) merged[k] = patch[k] == null ? "" : patch[k];
+      });
+      if (Array.isArray(patch.extraFields)) merged.extraFields = patch.extraFields.map(function (f) { return { label: (f && f.label) || "", value: (f && f.value) || "" }; });
+      if (patch.machines && typeof patch.machines === "object") merged.machines = Object.assign({}, patch.machines);
+      if (Array.isArray(patch.machineRange)) merged.machineRange = patch.machineRange.slice();
+      merged._patched = true;
+      map.set(id, merged);
+    });
+    ITEMS = Array.from(map.values()).sort(function (a, b) { return a.id - b.id; });
+    ITEM_BY_ID = new Map(ITEMS.map(function (i) { return [i.id, i]; }));
+    ALL_MACHINE_ROWS = ITEMS.map(function (i) {
+      return { id: i.id, code: i.code, rubber: i.rubber, cv: i.cv, source: i.source, machines: i.machines };
+    });
+    SEARCH_TEXT_CACHE = new Map();
+    COUNTERPART_CACHE = new Map();
+    rebuildMoldMaps();
+  }
+
+  function searchTextFor(item) {
+    var t = SEARCH_TEXT_CACHE.get(item.id);
+    if (t != null) return t;
+    var parts = [item.source, item.sheet, item.code, item.name, item.rubber, item.cv, item.car, item.client, item.note];
+    item.extraFields.forEach(function (f) { parts.push(f.label || "", f.value || ""); });
+    item.grid.forEach(function (row) { parts.push((row || []).join(" ")); });
+    t = parts.join(" ").toLowerCase();
+    SEARCH_TEXT_CACHE.set(item.id, t);
+    return t;
+  }
+
+  function getStandard(id) {
+    var seed = (SEED.standards || {})[String(id)] || null;
+    var patch = lsGetJSON("std_patch:" + id);
+    var fields = {};
+    if (seed && seed.fields) Object.keys(seed.fields).forEach(function (k) { fields[k] = seed.fields[k]; });
+    if (patch && patch.fields) Object.keys(patch.fields).forEach(function (k) { fields[k] = patch.fields[k]; });
+    return {
+      found: !!(seed || patch),
+      fields: fields,
+      moldPhotoData: (patch && patch.moldPhotoData) || "",
+      productPhotoData: (patch && patch.productPhotoData) || ""
+    };
+  }
+
+  function getStats() {
+    var stdCount = 0;
+    ITEMS.forEach(function (it) {
+      if ((SEED.standards || {})[String(it.id)] || lsGetRaw("std_patch:" + it.id)) stdCount++;
+    });
+    var photoSet = new Set();
+    ITEMS.forEach(function (it) { it.images.forEach(function (f) { photoSet.add(f); }); });
+    return { items: ITEMS.length, standards: stdCount, photos: photoSet.size };
+  }
+
+  /* ── server logic port: codes, families, molds, estimates ────── */
+  function normalizeCode(s) { return String(s || "").toLowerCase().replace(/[-\s]/g, ""); }
+  /* Search-only typo key: Korean part numbers often mix up O/0, I/1 and
+     lowercase l/1 (e.g. 54560-5HAOA ↔ 54560-5HA0A). Folding them here lets
+     a typed 54560-5HA0A find the 54560-5HAOA rows without changing any
+     displayed code. */
+  function typoKey(s) { return normalizeCode(s).replace(/o/g, "0").replace(/i/g, "1").replace(/l/g, "1"); }
+
+  function familyKey(code) {
+    var s = String(code || "").trim().toUpperCase();
+    s = s.replace(/\([^)]*\)/g, " ").trim().replace(/\s+/g, " ");
+    if (/^V\d/.test(s)) s = s.slice(1);
+    s = s.replace(/\s*-\s*\d{1,2}$/, "");
+    return normalizeCode(s);
+  }
+
+  function baseCodeDisplay(code) {
+    var s = String(code || "").trim().replace(/\([^)]*\)/g, " ").trim().replace(/\s+/g, " ");
+    if (/^V\d/i.test(s)) s = s.slice(1);
+    s = s.replace(/\s*-\s*\d{1,2}$/, "");
+    return s.trim();
+  }
+
+  function compactVariants(value) {
+    var v = String(value || "");
+    var compact = normalizeCode(v);
+    var noParen = normalizeCode(v.replace(/\([^)]*\)/g, " "));
+    return [compact, noParen, compact.replace(/^v(?=\d)/, ""), noParen.replace(/^v(?=\d)/, "")];
+  }
+
+  function sourceRange(source) {
+    var m = String(source || "").match(/(\d{2})호\s*[~-]\s*(\d{2})호/);
+    if (!m || !m[1] || !m[2]) return null;
+    return [Number(m[1]), Number(m[2])];
+  }
+  function inMachineRange(source, machine) {
+    if (!machine) return false;
+    var r = sourceRange(source);
+    return r !== null && machine >= r[0] && machine <= r[1];
+  }
+
+  function extractMoldNumber(row) {
+    if (row && row.moldNo != null && isFinite(Number(row.moldNo)) && Number(row.moldNo) > 0) {
+      return { value: Number(row.moldNo), fromSheet: true };
+    }
+    var sheet = String(row.sheet || "").trim();
+    var patterns = [
+      /(\d{1,2})\s*호(?:\s*\(\d+\))?\s*$/,
+      /\(\s*(\d{1,2})\s*번\s*\)\s*$/,
+      /-\s*(\d{1,2})(?:\s*\([^)]*\))?\s*$/,
+      /\(\s*(\d{1,2})\s*\)\s*$/
+    ];
+    for (var i = 0; i < patterns.length; i++) {
+      var m = sheet.match(patterns[i]);
+      if (m && m[1]) return { value: Number(m[1]), fromSheet: true };
+    }
+    var codeBeon = String(row.code || "").match(/\(\s*(\d{1,2})\s*번\s*\)/);
+    if (codeBeon && codeBeon[1]) return { value: Number(codeBeon[1]), fromSheet: false };
+    var suffix = String(row.code || "").replace(/\([^)]*\)/g, " ").trim().match(/-\s*(\d{1,2})\s*$/);
+    if (suffix && suffix[1]) return { value: Number(suffix[1]), fromSheet: false };
+    return null;
+  }
+
+  function assignMoldNumbers(rows) {
+    var extracted = rows.map(function (row) { return { row: row, mold: extractMoldNumber(row) }; });
+    var assigned = new Map();
+    var used = new Set();
+    [true, false].forEach(function (fromSheet) {
+      extracted.forEach(function (x) {
+        if (!x.mold || x.mold.fromSheet !== fromSheet || used.has(x.mold.value)) return;
+        assigned.set(x.row.id, x.mold.value);
+        used.add(x.mold.value);
+      });
+    });
+    extracted.forEach(function (x) {
+      if (assigned.has(x.row.id)) return;
+      var n = 1;
+      while (used.has(n)) n++;
+      assigned.set(x.row.id, n);
+      used.add(n);
+    });
+    return assigned;
+  }
+
+  function findCounterparts(all, self) {
+    if (self.isUserAdded) return [];
+    var selfRange = sourceRange(self.source);
+    if (!selfRange) return [];
+    var fam = familyKey(self.code);
+    if (!fam) return [];
+    var family = all.filter(function (r) { return !r.isUserAdded && familyKey(r.code) === fam; });
+    var bySource = new Map();
+    family.forEach(function (r) {
+      var list = bySource.get(r.source) || [];
+      list.push(r);
+      bySource.set(r.source, list);
+    });
+    var moldById = new Map();
+    bySource.forEach(function (fileRows) {
+      assignMoldNumbers(fileRows).forEach(function (mold, id) { moldById.set(id, mold); });
+    });
+    var selfMold = moldById.get(self.id);
+    if (selfMold === undefined) return [];
+    return family.filter(function (r) {
+      if (r.id === self.id || moldById.get(r.id) !== selfMold) return false;
+      var range = sourceRange(r.source);
+      return range !== null && (range[1] < selfRange[0] || range[0] > selfRange[1]);
+    }).sort(function (a, b) {
+      return ((sourceRange(a.source) || [0])[0] - (sourceRange(b.source) || [0])[0]) || (a.id - b.id);
+    });
+  }
+
+  function getCounterpartsCached(item) {
+    if (COUNTERPART_CACHE.has(item.id)) return COUNTERPART_CACHE.get(item.id);
+    var c = findCounterparts(ITEMS, item);
+    COUNTERPART_CACHE.set(item.id, c);
+    return c;
+  }
+
+  function mergedMachinesMap(self, counterparts) {
+    var out = {};
+    counterparts.slice().reverse().forEach(function (c) { Object.assign(out, c); });
+    Object.assign(out, self);
+    return out;
+  }
+
+  function median(values) {
+    if (!values.length) return null;
+    var sorted = values.slice().sort(function (a, b) { return a - b; });
+    var mid = Math.floor(sorted.length / 2);
+    var hi = sorted[mid];
+    if (sorted.length % 2 === 1) return hi;
+    var lo = sorted[mid - 1];
+    return (lo + hi) / 2;
+  }
+  function round5(v) { return Math.round(v / 5) * 5; }
+  function fmtNum(v) { return Number.isInteger(v) ? String(v) : String(Math.round(v * 1000) / 1000); }
+  function parseCv(cv) {
+    var s = String(cv || "");
+    var mult = s.match(/(\d+)\s*[×xX]\s*(\d+)/);
+    if (mult && mult[1] && mult[2]) return Number(mult[1]) * Number(mult[2]);
+    var first = s.match(/\d+/);
+    return first ? Number(first[0]) : null;
+  }
+
+  function recordedValue(row, machine) {
+    var own = row.machines[String(machine)];
+    if (own !== undefined) return { value: own, basis: biText("basis.recorded") };
+    return null;
+  }
+
+  function machineValueFor(row, machine, all) {
+    var rec = recordedValue(row, machine);
+    if (rec) return { machine: machine, value: rec.value, estimated: false, basis: rec.basis };
+    var factor = MACHINE_FACTOR[String(machine)] != null ? MACHINE_FACTOR[String(machine)] : 1;
+    var estimate = function (base, basisText) {
+      return { machine: machine, value: round5(base * factor), estimated: true, basis: basisText + " · " + biText("basis.factor", { m: machine, f: fmtNum(factor) }) };
+    };
+    var codeValues = [];
+    all.forEach(function (r) {
+      if (normalizeCode(r.code) === normalizeCode(row.code)) Object.values(r.machines).forEach(function (v) { codeValues.push(Number(v)); });
+    });
+    var codeMedian = median(codeValues);
+    if (codeMedian !== null) return estimate(codeMedian, biText("basis.sameCode", { med: fmtNum(codeMedian) }));
+    var rubber = String(row.rubber || "").trim();
+    if (rubber) {
+      var sameGroup = all.filter(function (r) { return normalizeCode(r.code) !== normalizeCode(row.code) && String(r.rubber || "").trim() === rubber; });
+      var exactCv = sameGroup.filter(function (r) { return String(r.cv || "").trim() === String(row.cv || "").trim() && String(row.cv || "").trim(); });
+      var exactValues = [];
+      exactCv.forEach(function (r) { Object.values(r.machines).forEach(function (v) { exactValues.push(Number(v)); }); });
+      var exactMedian = median(exactValues);
+      if (exactMedian !== null) return estimate(exactMedian, biText("basis.sameRubberCv", { rubber: rubber, cv: String(row.cv || "").trim(), med: fmtNum(exactMedian) }));
+      var targetCv = parseCv(row.cv);
+      if (targetCv) {
+        var perCavity = [];
+        sameGroup.forEach(function (r) {
+          var c = parseCv(r.cv);
+          if (!c) return;
+          Object.values(r.machines).forEach(function (v) { perCavity.push(Number(v) / c); });
+        });
+        var perMedian = median(perCavity);
+        if (perMedian !== null) return estimate(perMedian * targetCv, biText("basis.perCavity", { rubber: rubber, med: fmtNum(perMedian), cv: targetCv }));
+      }
+      var rubberValues = [];
+      sameGroup.forEach(function (r) { Object.values(r.machines).forEach(function (v) { rubberValues.push(Number(v)); }); });
+      var rubberMedian = median(rubberValues);
+      if (rubberMedian !== null) return estimate(rubberMedian, biText("basis.sameRubber", { rubber: rubber, med: fmtNum(rubberMedian) }));
+    }
+    return { machine: machine, value: null, estimated: true, basis: biText("basis.none") };
+  }
+
+  function rankOf(row, q) {
+    /* Home search matches ONLY the item number (품번/code) and the item
+       name (품명/name); rubber, car, client, sheet and source are never
+       matched here. */
+    if (!q) return 5;
+    var nq = normalizeCode(q);
+    if (nq) {
+      var rc = normalizeCode(row.code);
+      if (rc === nq) return 0;
+      if (rc.indexOf(nq) >= 0) return 1;
+      var tq = typoKey(q);
+      if (tq.length >= 4) {
+        var tc = typoKey(row.code);
+        if (tc === tq) return 0;
+        if (tc.indexOf(tq) >= 0) return 1;
+      }
+    }
+    var name = String(row.name || "").toLowerCase();
+    if (name.indexOf(q) >= 0) return 2;
+    return -1;
+  }
+
+  /* ── grid + condition logic port ──────────────────────────────── */
+  function isDisplayMarker(v) {
+    var t = String(v == null ? "" : v).replace(/\\n/g, " ").trim();
+    return /^[가-힣]$/.test(t) || /^[xX]$/.test(t);
+  }
+  function isConditionMarker(v) {
+    return /^[가-힣]$/.test(v) || /^[xX]$/.test(v) || /^\d{4}\s*[-년]/.test(v);
+  }
+
+  function gridLayout(grid) {
+    if (!Array.isArray(grid)) return null;
+    for (var i = 0; i < Math.min(grid.length, 12); i++) {
+      var row = grid[i] || [];
+      var machineCols = [];
+      var standardCol = -1;
+      row.forEach(function (cell, c) {
+        var s = String(cell == null ? "" : cell).trim();
+        var m = s.match(/^(\d{2})\s*호기$/);
+        if (m && m[1]) machineCols.push({ machine: Number(m[1]), col: c });
+        if (s.indexOf("업체표준") >= 0) standardCol = c;
+      });
+      if (machineCols.length >= 5) return { headerIdx: i, machineCols: machineCols, standardCol: standardCol };
+    }
+    return null;
+  }
+
+  function cleanMarkerCells(grid) {
+    var layout = gridLayout(grid);
+    if (!layout) return grid;
+    var firstMachineCol = Math.min.apply(null, layout.machineCols.map(function (c) { return c.col; }));
+    return grid.map(function (row, i) {
+      if (i <= layout.headerIdx + 1) return row;
+      return row.map(function (cell, c) { return c >= firstMachineCol && isDisplayMarker(cell) ? "" : cell; });
+    });
+  }
+
+  function mergeGrids(selfGrid, counterpartGrids) {
+    var selfLayout = gridLayout(selfGrid);
+    if (!selfLayout) return cleanMarkerCells(selfGrid);
+    var counterparts = [];
+    counterpartGrids.forEach(function (grid) {
+      var layout = gridLayout(grid);
+      if (layout) counterparts.push({ grid: grid, layout: layout });
+    });
+    if (!counterparts.length) return cleanMarkerCells(selfGrid);
+
+    var machineSet = {};
+    selfLayout.machineCols.forEach(function (c) { machineSet[c.machine] = true; });
+    counterparts.forEach(function (c) { c.layout.machineCols.forEach(function (m) { machineSet[m.machine] = true; }); });
+    var machines = Object.keys(machineSet).map(Number).sort(function (a, b) { return a - b; });
+    var hasStandard = selfLayout.standardCol >= 0 || counterparts.some(function (c) { return c.layout.standardCol >= 0; });
+    var firstMachineCol = hasStandard ? 3 : 2;
+    var width = firstMachineCol + machines.length * 3;
+    var machineStart = function (machine) { return firstMachineCol + machines.indexOf(machine) * 3; };
+
+    var ownerOf = function (machine) {
+      var selfCol = selfLayout.machineCols.filter(function (c) { return c.machine === machine; })[0];
+      if (selfCol) return { grid: selfGrid, layout: selfLayout, col: selfCol.col };
+      for (var i = 0; i < counterparts.length; i++) {
+        var c = counterparts[i];
+        var col = c.layout.machineCols.filter(function (m) { return m.machine === machine; })[0];
+        if (col) return { grid: c.grid, layout: c.layout, col: col.col };
+      }
+      return null;
+    };
+
+    var fill = function (n, v) { var a = []; for (var i = 0; i < n; i++) a.push(v); return a; };
+    var headerRow = fill(width, "");
+    headerRow[0] = (selfGrid[selfLayout.headerIdx] || [])[0] || "구     분";
+    if (hasStandard) headerRow[2] = "업체표준";
+    machines.forEach(function (machine) { headerRow[machineStart(machine)] = machine + "호기"; });
+
+    var subRow = fill(width, "");
+    machines.forEach(function (machine) {
+      var owner = ownerOf(machine);
+      var sub = owner ? (owner.grid[owner.layout.headerIdx + 1] || []) : [];
+      for (var k = 0; k < 3; k++) {
+        var v = owner ? sub[owner.col + k] : undefined;
+        subRow[machineStart(machine) + k] = v != null ? v : ["기존", "변경", "변경"][k];
+      }
+    });
+
+    var selfBody = selfGrid.slice(selfLayout.headerIdx + 2);
+    var counterpartBodies = counterparts.map(function (c) { return c.grid.slice(c.layout.headerIdx + 2); });
+    var rowCount = Math.max.apply(null, [selfBody.length].concat(counterpartBodies.map(function (b) { return b.length; })));
+    var body = [];
+    for (var i = 0; i < rowCount; i++) {
+      var merged = fill(width, "");
+      var selfRow = selfBody[i];
+      var cpRows = counterpartBodies.map(function (b) { return b[i]; });
+      merged[0] = (selfRow && selfRow[0]) || (cpRows.filter(function (r) { return r && r[0]; })[0] || [])[0] || "";
+      merged[1] = (selfRow && selfRow[1]) || (cpRows.filter(function (r) { return r && r[1]; })[0] || [])[1] || "";
+      if (hasStandard) {
+        var selfStd = selfLayout.standardCol >= 0 && selfRow ? selfRow[selfLayout.standardCol] : undefined;
+        merged[2] = selfStd || counterparts.map(function (c, k) {
+          return c.layout.standardCol >= 0 && cpRows[k] ? cpRows[k][c.layout.standardCol] : undefined;
+        }).filter(function (v) { return v; })[0] || "";
+      }
+      machines.forEach(function (machine) {
+        var owner = ownerOf(machine);
+        if (!owner) return;
+        var ownerRow = owner.grid[owner.layout.headerIdx + 2 + i];
+        for (var k = 0; k < 3; k++) {
+          var cell = ownerRow ? (ownerRow[owner.col + k] != null ? ownerRow[owner.col + k] : "") : "";
+          merged[machineStart(machine) + k] = isDisplayMarker(cell) ? "" : cell;
+        }
+      });
+      body.push(merged);
+    }
+    return selfGrid.slice(0, selfLayout.headerIdx).concat([headerRow, subRow], body);
+  }
+
+  /* 2026-12-25 #9576/#9591: the 기계 조건 editor follows the same split as
+     the Detail condition table — 사출위치 (6 rows) then 사이드 위치 (5 rows).
+     The old "사이드 설정" group (sideRise…sideTime) is removed from the UI
+     because 0/353 items carry any value there; its keys stay in
+     CONDITION_LEGACY_KEYS so stored cond_patch / JSON backups round-trip
+     untouched. */
+  var CONDITION_GROUPS = [
+    { tk: "cond.g1", title: "사출위치", fields: [
+      { key: "rubberInj", label: "고무주입량", k: "cf.rubberInj" }, { key: "emptyShot", label: "공사출량", k: "cf.emptyShot" }, { key: "pos1", label: "1차위치", k: "cf.pos1" },
+      { key: "pos2", label: "2차위치", k: "cf.pos2" }, { key: "pos3", label: "3차위치", k: "cf.pos3" }, { key: "holdPos", label: "보압위치", k: "cf.holdPos" }
+    ] },
+    { tk: "cond.g2", title: "사이드 위치", fields: [
+      { key: "risePos", label: "상승위치", k: "cf.risePos" }, { key: "slowRise", label: "저속상승", k: "cf.slowRise" }, { key: "slowDown", label: "저속하강", k: "cf.slowDown" },
+      { key: "downPos", label: "하강위치", k: "cf.downPos" }, { key: "gasVentPos", label: "가스빼기위치", k: "cf.gasVentPos" }
+    ] },
+    /* 2026-12-25 #9871/#10236/#10248 (IMG_8154 / IMG_8155): 기능 설정 holds EXACTLY
+       five rows in this order — ① 사출 후 가스 배출 횟수 (gasAfter) ② 사출 중 가스
+       배출 1차 횟수 (gasInj1) ③ 사출 중 가스 배출 2차 횟수 (gasInj2) ④ 성형 중
+       가스 배출 횟수 (gasMoldFunc) ⑤ 가스배기 압력·속도 (gasPsP | gasPsS, two
+       side-by-side % inputs, EMPTY by default — never pre-filled, #9294) at the
+       BOTTOM. All four count rows carry the localized 회/times unit chip
+       (cf.countUnit, #10248). The separate 가스 배출 횟수 (gasCount) row is
+       REMOVED from the UI; gasInj3 (real Excel data, 291 items / 2,225 cells) and
+       gasCount stay in CONDITION_HIDDEN_KEYS / the raw grid / cond_patch /
+       backups so old saved values and JSON backups never break. */
+    { tk: "cond.g3", title: "기능설정", fields: [
+      { key: "gasAfter", label: "사출후가스", k: "cf.gasAfter", unitKey: "cf.countUnit" },
+      { key: "gasInj1", label: "사출중가스1차", k: "cf.gasInj1", unitKey: "cf.countUnit" },
+      { key: "gasInj2", label: "사출중가스2차", k: "cf.gasInj2", unitKey: "cf.countUnit" },
+      { key: "gasMoldFunc", label: "성형중가스", k: "cf.gasMold", unitKey: "cf.countUnit" },
+      { key: "gasPsP", label: "가스배기압력", k: "cf.gasPsP", pair: "gasps", pairKey: "cf.gasPs" },
+      { key: "gasPsS", label: "가스배기속도", k: "cf.gasPsS", pair: "gasps", pairKey: "cf.gasPs" }
+    ] },
+    { tk: "cond.g4", title: "시간설정", fields: [
+      { key: "injTime", label: "사출시간", k: "cf.injTime" }, { key: "holdTime", label: "보압시간", k: "cf.holdTime" }, { key: "chargeTime", label: "차지시간", k: "cf.chargeTime" },
+      { key: "moldTime", label: "성형시간", k: "cf.moldTime" }, { key: "gasVentTime", label: "가스빼기시간", k: "cf.gasVentTime" }, { key: "gasMoldTime", label: "성형중가스", k: "cf.gasMoldTime" },
+      { key: "vacuumTime", label: "진공시간", k: "cf.vacuumTime" }
+    ] },
+    { tk: "cond.g5", title: "온도설정", fields: [
+      { key: "upperPlate", label: "상열판", k: "cf.upperPlate" }, { key: "lowerPlate", label: "하열판", k: "cf.lowerPlate" }, { key: "chamber", label: "챔버", k: "cf.chamber" },
+      { key: "screw", label: "스크류", k: "cf.screw" }, { key: "upperMold", label: "상금형", k: "cf.upperMold" }, { key: "lowerMold", label: "하금형", k: "cf.lowerMold" }
+    ] }
+  ];
+  var CONDITION_KEY_LABEL = {};
+  var CONDITION_KEYS = [];
+  CONDITION_GROUPS.forEach(function (g) { g.fields.forEach(function (f) { CONDITION_KEYS.push(f.key); CONDITION_KEY_LABEL[f.key] = f.label; }); });
+  /* 2026-12-25 #9871: 사출중가스3차 (gasInj3) has real Excel data (291 items /
+     2,225 item×machine cells). Its editor row is replaced by 가스배기 압력·속도,
+     but it stays in CONDITION_KEYS / CONDITION_FIELDS so the raw Excel grid,
+     getCondition() and cond_patch / JSON backups keep it intact. */
+  var CONDITION_HIDDEN_KEYS = ["gasInj3", "gasCount"];
+  CONDITION_HIDDEN_KEYS.forEach(function (k) { if (CONDITION_KEYS.indexOf(k) < 0) CONDITION_KEYS.push(k); });
+  CONDITION_KEY_LABEL.gasInj3 = "사출중가스3차";
+  CONDITION_KEY_LABEL.gasCount = "가스배출횟수";
+  var CONDITION_FIELDS = CONDITION_KEYS.map(function (k) { return { key: k, label: CONDITION_KEY_LABEL[k] }; });
+  /* Legacy side-setting keys (hidden from the editor; kept so existing
+     cond_patch values and JSON backups are preserved verbatim). */
+  var CONDITION_LEGACY_KEYS = ["sideRise", "sideDown", "sidePos", "sideSpeed", "sideTime"];
+  CONDITION_LEGACY_KEYS.forEach(function (k) { CONDITION_KEYS.push(k); });
+
+  /* 2026-12-25 #9482/#9491 — 인젝션 압,속 (압력% | 속도%) from the 350ton
+     3000cc INJECTION 진공 M/C screen: 8 fixed rows, 2 cells (압력% | 속도%)
+     each, edited per item + machine inside the 기계 조건 editor and stored in
+     inj_ps_patch:<itemId> = { "<machine>": { "inj1": {p:"", s:""}, … } }.
+     STRICT #9294: every cell starts EMPTY for every item and machine —
+     no value is ever copied from the photo or another item. */
+  var INJ_PS_ROWS = [
+    { key: "inj1", k: "injps.r1" }, { key: "inj2", k: "injps.r2" }, { key: "inj3", k: "injps.r3" },
+    { key: "inj4", k: "injps.r4" }, { key: "inj5", k: "injps.r5" }, { key: "inj6", k: "injps.r6" },
+    { key: "inj7", k: "injps.r7" }, { key: "inj8", k: "injps.r8" }
+  ];
+  /* 2026-12-25 #9712 (IMG_8152): the user circled ONLY the top 4 rows — the
+     기계 조건 editor card and the Detail 압력·속도 card/panel show EXACTLY
+     1차 사출 · 2차 사출 · 3차 사출 · 보압 사출. inj5–inj8 stay in the data model
+     (injPsRowsFor / save / dirty check / backup / i18n keys) so any existing
+     saved values and backups are kept intact. */
+  var INJ_PS_VISIBLE = INJ_PS_ROWS.slice(0, 4);
+  function getInjPsData(id) {
+    var raw = lsGetJSON("inj_ps_patch:" + id);
+    return (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+  }
+  function injPsRowsFor(data, machine) {
+    var out = {};
+    var src = (data && data[String(machine)]) || {};
+    INJ_PS_ROWS.forEach(function (r) {
+      var v = src[r.key] || {};
+      out[r.key] = { p: String(v.p == null ? "" : v.p), s: String(v.s == null ? "" : v.s) };
+    });
+    return out;
+  }
+  function injPsRowsHaveAny(rows) {
+    return INJ_PS_ROWS.some(function (r) {
+      var v = rows && rows[r.key];
+      return !!(v && (String(v.p == null ? "" : v.p) !== "" || String(v.s == null ? "" : v.s) !== ""));
+    });
+  }
+  function injPsTitleHtml(extra) {
+    return bi("injps.title") + ' <span class="injps-sub">(' + biText("injps.colP") + ' | ' + biText("injps.colS") + ')</span>' + (extra || '');
+  }
+  function injPsCardHtml(machine, rows) {
+    var m = machine;
+    var head = '<div class="injps-row injps-head-row"><span class="injps-lbl"></span>' +
+      '<span class="injps-colh">' + bi("injps.colP") + '</span>' +
+      '<span class="injps-colh">' + bi("injps.colS") + '</span></div>';
+    var body = INJ_PS_VISIBLE.map(function (r) {
+      var v = (rows && rows[r.key]) || { p: "", s: "" };
+      var p = String(v.p == null ? "" : v.p), sc = String(v.s == null ? "" : v.s);
+      var cell = function (col, val, colKey) {
+        return '<span class="injps-cell"><input type="text" class="injps-inp' + (val.indexOf("%") >= 0 ? " has-unit" : "") + '" inputmode="decimal" autocomplete="off" spellcheck="false" data-injps-row="' + r.key + '" data-injps-col="' + col + '" aria-label="' + attr(m + "호기 " + biText(r.k) + " " + biText(colKey)) + '" placeholder="—" value="' + attr(val) + '"><span class="injps-unit" aria-hidden="true">%</span></span>';
+      };
+      return '<div class="injps-row"><span class="injps-lbl">' + bi(r.k) + '</span>' + cell("p", p, "injps.colP") + cell("s", sc, "injps.colS") + '</div>';
+    }).join("");
+    return '<div class="cond-group injps-group" id="injps-card">' +
+      '<h3 class="injps-h">' + injPsTitleHtml('') + '</h3>' +
+      '<div class="injps-grid">' + head + body + '</div></div>';
+  }
+  /* 2026-12-25 #9628 — read-only Detail card shared by the auto block above the
+     fold and the in-fold panel opened by the 압력·속도 toolbar button: 8 fixed
+     rows of 인젝션 압,속 (압력% | 속도%) for this item + machine; empty cells
+     show "—" (never guessed, #9294). Carries the 입력 / 수정 button that jumps
+     straight to this item + machine's 기계 조건 (inj_ps) editor. */
+  function injPsHasSaved(id, machine) {
+    var m = Number(machine) || 0;
+    if (!m) return false;
+    return injPsRowsHaveAny(injPsRowsFor(getInjPsData(id), m));
+  }
+  function injPsReadCardHtml(id, machine, panel) {
+    var m = Number(machine) || 0;
+    var rows = injPsRowsFor(getInjPsData(id), m);
+    var has = injPsRowsHaveAny(rows);
+    var head = '<div class="injps-row injps-head-row"><span class="injps-lbl"></span>' +
+      '<span class="injps-colh">' + bi("injps.colP") + '</span>' +
+      '<span class="injps-colh">' + bi("injps.colS") + '</span></div>';
+    var body = INJ_PS_VISIBLE.map(function (r) {
+      var v = rows[r.key] || { p: "", s: "" };
+      var one = function (x) { var t = String(x == null ? "" : x).trim(); return t === "" ? "—" : t; };
+      return '<div class="injps-row"><span class="injps-lbl">' + bi(r.k) + '</span>' +
+        '<span class="injps-val">' + esc(one(v.p)) + '</span>' +
+        '<span class="injps-val">' + esc(one(v.s)) + '</span></div>';
+    }).join("");
+    return '<section class="injps-card' + (panel ? " injps-panel" : "") + '" id="' + (panel ? "injps-detail-panel" : "injps-detail") + '">' +
+      '<div class="injps-card-top"><h3 class="injps-card-h">' + injPsTitleHtml('<span class="injps-mach">' + esc(m) + '호기</span>') + '</h3>' +
+      '<button type="button" class="injps-edit-btn" data-action="edit-injps" aria-label="' + attr(biText("injps.editBtnAria")) + '">' + bi("injps.editBtn") + '</button></div>' +
+      (has ? "" : '<p class="injps-empty">' + bi("injps.panelEmpty") + '</p>') +
+      '<div class="injps-grid">' + head + body + '</div></section>';
+  }
+  /* Auto read-only Detail block: shown only when this item + machine has at
+     least one saved 인젝션 압,속 value (same as before). */
+  function injPsDetailHtml(id, machine) {
+    var m = Number(machine) || 0;
+    if (!m || !injPsHasSaved(id, m)) return "";
+    return injPsReadCardHtml(id, m, false);
+  }
+  /* In-fold panel toggled by the 압력·속도 button beside 내 호기만 보기: shown
+     for every selected item + machine, even when all 16 cells are empty. */
+  function injPsPanelHtml(id, machine) {
+    var m = Number(machine) || 0;
+    if (!m) return "";
+    return injPsReadCardHtml(id, m, true);
+  }
+  /* The 압력·속도 button reads as active whenever this item + machine's
+     인젝션 압,속 card is showing (auto block above the fold or opened panel). */
+  function injPsCardShown(id, machine) {
+    var d = state.detail || {};
+    var panelOn = !!(d.psOpen && Number(d.id) === Number(id));
+    return panelOn || injPsHasSaved(id, machine);
+  }
+
+  /* 2026-12-25 #9871/#10236 — 가스배기 압력·속도 (gasPsP | gasPsS) and the legacy
+     가스 배출 횟수 (gasCount) are stored inside the existing cond_patch:<itemId> →
+     "<machine>": { gasPsP, gasPsS, gasCount } (already covered by
+     BACKUP_PREFIXES, Export/Import, Reset and deleteUserItem). Every cell
+     starts EMPTY ("") for every item and machine — never copied from the
+     photo or another item (#9294). gasCount is hidden from the editor (#10236);
+     its Detail row renders only when a legacy saved value exists. */
+  function unitLabel(key) {
+    if (key === "cf.pctUnit") return "%";
+    if (key === "cf.countUnit") return (uiLang === "ko" ? (K(key) || "회") : (L(key) || K(key) || "회"));
+    return "";
+  }
+  /* 2026-12-25 #10248 — hide the unit chip (%, 회, times …) whenever the typed
+     value already carries the unit itself, so the chip never duplicates. */
+  function condHasUnit(val, unitKey) {
+    var v = String(val == null ? "" : val);
+    if (v.indexOf("%") >= 0) return true;
+    var u = unitLabel(unitKey || "cf.pctUnit");
+    return !!(u && v.indexOf(u) >= 0);
+  }
+  function gasPsValuesFor(id, machine) {
+    var m = Number(machine) || 0;
+    if (!m) return { p: "", s: "", c: "" };
+    var cond = getCondition(id);
+    var f = (cond && cond.byMachine && cond.byMachine[String(m)]) || {};
+    return {
+      p: String(f.gasPsP == null ? "" : f.gasPsP).trim(),
+      s: String(f.gasPsS == null ? "" : f.gasPsS).trim(),
+      c: String(f.gasCount == null ? "" : f.gasCount).trim()
+    };
+  }
+  function gasPsHasSaved(id, machine) {
+    var v = gasPsValuesFor(id, machine);
+    return !!(v.p !== "" || v.s !== "" || v.c !== "");
+  }
+  function gasPsReadCardHtml(id, machine, panel) {
+    var m = Number(machine) || 0;
+    var v = gasPsValuesFor(id, m);
+    if (v.p === "" && v.s === "" && v.c === "") return "";
+    var one = function (x) { return x === "" ? "—" : x; };
+    var valCell = function (x, unitKey) {
+      return '<span class="gasps-val">' + esc(one(x)) + (x === "" ? "" : '<span class="gasps-u">' + esc(unitLabel(unitKey)) + '</span>') + '</span>';
+    };
+    return '<section class="gasps-card' + (panel ? " gasps-panel" : "") + '" id="' + (panel ? "gasps-detail-panel" : "gasps-detail") + '">' +
+      '<div class="injps-card-top"><h3 class="injps-card-h">' + bi("cf.gasPs") + '<span class="injps-mach">' + esc(m) + '호기</span></h3></div>' +
+      '<div class="gasps-pair">' +
+        '<div class="gasps-cell"><p class="gasps-k">' + bi("cf.pairP") + '</p>' + valCell(v.p, "cf.pctUnit") + '</div>' +
+        '<div class="gasps-cell"><p class="gasps-k">' + bi("cf.pairS") + '</p>' + valCell(v.s, "cf.pctUnit") + '</div>' +
+      '</div>' +
+      /* #10236 — the separate 가스 배출 횟수 (gasCount) row is gone from the UI; the
+         legacy row renders ONLY when an old cond_patch/backup already saved a value. */
+      (v.c !== "" ? '<div class="gasps-count"><span class="gasps-k">' + bi("cf.gasCount") + '</span>' + valCell(v.c, "cf.countUnit") + '</div>' : '') +
+    '</section>';
+  }
+  /* Auto read-only Detail block — hidden when all three are empty (#9871). */
+  function gasPsDetailHtml(id, machine) {
+    var m = Number(machine) || 0;
+    if (!m || !gasPsHasSaved(id, m)) return "";
+    return gasPsReadCardHtml(id, m, false);
+  }
+  /* Shown inside the 압력·속도 panel only when this item + machine has values. */
+  function gasPsPanelHtml(id, machine) {
+    var m = Number(machine) || 0;
+    if (!m || !gasPsHasSaved(id, m)) return "";
+    return gasPsReadCardHtml(id, m, true);
+  }
+
+  function emptyConditionFields() {
+    var out = {};
+    CONDITION_KEYS.forEach(function (k) { out[k] = ""; });
+    return out;
+  }
+
+  function extractConditionFromGrid(grid) {
+    var byMachine = {};
+    var layout = gridLayout(grid);
+    if (!layout) return { byMachine: byMachine, sheetMachines: [] };
+    var headerIdx = layout.headerIdx;
+    var machineCols = layout.machineCols;
+    var labelToKey = new Map();
+    CONDITION_FIELDS.forEach(function (f) { if (f.label !== "성형중가스") labelToKey.set(f.label, f.key); });
+    labelToKey.set("사이드상승위치", "sideRise");
+    labelToKey.set("사이드하강위치", "sideDown");
+    var gasMoldSeen = 0;
+    for (var r = headerIdx + 1; r < grid.length; r++) {
+      var row = grid[r] || [];
+      var labels = [row[1] || "", row[0] || ""].map(function (s) { return String(s).replace(/\s+/g, ""); });
+      var label = labels.filter(function (l) { return l === "성형중가스" || labelToKey.has(l); })[0];
+      if (!label) continue;
+      var key;
+      if (label === "성형중가스") { gasMoldSeen++; key = gasMoldSeen === 1 ? "gasMoldFunc" : "gasMoldTime"; }
+      else key = labelToKey.get(label);
+      if (!key) continue;
+      machineCols.forEach(function (mc, idx) {
+        var end = machineCols[idx + 1] ? machineCols[idx + 1].col : mc.col + 3;
+        var value = "";
+        for (var c = mc.col; c < end; c++) {
+          var v = String(row[c] == null ? "" : row[c]).replace(/\\n/g, " ").trim();
+          if (!v || isConditionMarker(v)) continue;
+          if (key === "rubberInj" && !/^\d+(\.\d+)?$/.test(v)) continue;
+          value = v;
+        }
+        if (!value) return;
+        var fields = byMachine[String(mc.machine)] || {};
+        fields[key] = value;
+        byMachine[String(mc.machine)] = fields;
+      });
+    }
+    return { byMachine: byMachine, sheetMachines: machineCols.map(function (c) { return c.machine; }) };
+  }
+
+  function mergedCondition(self, counterparts) {
+    var sources = [self].concat(counterparts || []);
+    var extracts = sources.map(function (s) { return extractConditionFromGrid(s.grid); });
+    var sheetSet = {};
+    extracts.forEach(function (e) { e.sheetMachines.forEach(function (m) { sheetSet[m] = true; }); });
+    var sheetMachines = Object.keys(sheetSet).map(Number).sort(function (a, b) { return a - b; });
+    var mergedMachines = {};
+    sources.slice().reverse().forEach(function (s) { Object.assign(mergedMachines, s.machines || {}); });
+    var byMachine = {};
+    MACHINES.forEach(function (m) {
+      var fields = {};
+      CONDITION_KEYS.forEach(function (key) {
+        var value;
+        for (var i = 0; i < sources.length; i++) {
+          var saved = sources[i].saved && sources[i].saved[String(m)];
+          if (saved && saved[key] !== undefined) { value = saved[key]; break; }
+        }
+        if (value === undefined) {
+          for (var j = 0; j < extracts.length; j++) {
+            var ex = extracts[j].byMachine[String(m)];
+            if (ex && ex[key] !== undefined) { value = ex[key]; break; }
+          }
+        }
+        if (value === undefined && key === "rubberInj" && mergedMachines[String(m)] !== undefined) value = String(mergedMachines[String(m)]);
+        fields[key] = value == null ? "" : String(value);
+      });
+      byMachine[String(m)] = fields;
+    });
+    return {
+      byMachine: byMachine,
+      sheetMachines: sheetMachines,
+      savedMachines: MACHINES.filter(function (m) { return sources.some(function (s) { return s.saved && s.saved[String(m)] !== undefined; }); })
+    };
+  }
+
+  function getCondition(id) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return { byMachine: {}, savedMachines: [], sheetMachines: [] };
+    var selfSaved = lsGetJSON("cond_patch:" + id) || {};
+    var counterparts = [];
+    if (gridLayout(item.grid)) {
+      getCounterpartsCached(item).forEach(function (lite) {
+        var cp = ITEM_BY_ID.get(lite.id);
+        if (!cp) return;
+        if (!gridLayout(cp.grid)) return;
+        counterparts.push({ grid: cp.grid, saved: lsGetJSON("cond_patch:" + cp.id) || {}, machines: cp.machines });
+      });
+    }
+    return mergedCondition({ grid: item.grid, saved: selfSaved, machines: item.machines }, counterparts);
+  }
+
+  /* ── full item detail (merged grid + machine table) ───────────── */
+  function getItemFull(id) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return null;
+    var grid = item.grid.map(function (r) { return r.slice(); });
+    var counterparts = getCounterpartsCached(item);
+    var cpEntries = [];
+    if (gridLayout(grid)) {
+      counterparts.forEach(function (lite) {
+        var cp = ITEM_BY_ID.get(lite.id);
+        if (!cp) return;
+        var cg = cp.grid.map(function (r) { return r.slice(); });
+        if (!gridLayout(cg)) return;
+        cpEntries.push({ source: cp.source, grid: cg, machines: cp.machines });
+      });
+    }
+    var mergedGrid = mergeGrids(grid, cpEntries.map(function (c) { return c.grid; }));
+    var selfRow = {
+      id: item.id, code: item.code, rubber: item.rubber, cv: item.cv, source: item.source,
+      machines: mergedMachinesMap(item.machines, cpEntries.map(function (c) { return c.machines; }))
+    };
+    var machineTable = MACHINES.map(function (m) { return machineValueFor(selfRow, m, ALL_MACHINE_ROWS); });
+    var mergedLayout = gridLayout(mergedGrid);
+    var machineRange = mergedLayout ? mergedLayout.machineCols.map(function (c) { return c.machine; }) : item.machineRange;
+    return {
+      item: item,
+      grid: mergedGrid,
+      machineTable: machineTable,
+      mergedSource: cpEntries.map(function (c) { return c.source; }).join(" · "),
+      machineRange: machineRange
+    };
+  }
+
+  function selfMergedRow(item) {
+    var cps = getCounterpartsCached(item);
+    return {
+      id: item.id, code: item.code, rubber: item.rubber, cv: item.cv, source: item.source,
+      machines: mergedMachinesMap(item.machines, cps.map(function (c) { return c.machines; }))
+    };
+  }
+
+  /* ── search helpers ───────────────────────────────────────────── */
+  function clientList() {
+    var counts = new Map();
+    ITEMS.forEach(function (it) {
+      var c = String(it.client || "").trim();
+      if (!c) return;
+      counts.set(c, (counts.get(c) || 0) + 1);
+    });
+    return Array.from(counts.entries()).sort(function (a, b) { return (b[1] - a[1]) || a[0].localeCompare(b[0]); });
+  }
+
+  /* Template / summary sheets from the Excel workbooks (호기별고무량,
+     사출게이트청소현황, 품목별고무사용량, 양식, 현장양식 — the 21 rows with
+     no machine range and no real item code) are kept in the data but are
+     not real items, so they stay out of normal Home search, suggestions
+     and family lookup. Data Center still lists them untouched. */
+  var TEMPLATE_RECORD_RE = /호기별고무량|사출게이트청소현황|품목별고무사용량|현장양식|양식/;
+  function isTemplateRecord(it) {
+    if (!it || it.isUserAdded) return false;
+    var hasRange = !!(it.machineRange && it.machineRange.length);
+    var hasPhotos = !!(it.images && it.images.length);
+    var code = String(it.code || "").trim();
+    var name = String(it.name || "").trim();
+    var sheet = String(it.sheet || "").trim();
+    /* Blank/template workbook copies (incl. 81~90양식. with a range but
+       no code, name, photo or machine data). */
+    if (!hasPhotos && (TEMPLATE_RECORD_RE.test(code) || TEMPLATE_RECORD_RE.test(name))) return true;
+    /* The empty-range template/summary records (21 rows) — their sheet
+       or title is one of the template/summary names. */
+    if (!hasRange && !hasPhotos && TEMPLATE_RECORD_RE.test(sheet)) return true;
+    return false;
+  }
+  function searchableItems() {
+    return ITEMS.filter(function (it) { return !isTemplateRecord(it); });
+  }
+
+  function getSuggestions(query) {
+    var q = String(query || "").trim();
+    if (q.length < 2) return [];
+    var qn = normalizeCode(q);
+    var qt = typoKey(q);
+    var ql = q.toLowerCase();
+    /* A query with digits is an item-number query: only exact code/base
+       matches (never names or other fields) may show up, so unrelated
+       codes cannot sneak in. Name matching is offered only when the
+       query has no digits. */
+    var hasDigit = /[0-9]/.test(q);
+    var families = new Map();
+    searchableItems().forEach(function (it) {
+      var fam = familyKey(it.code) || normalizeCode(it.code);
+      var f = families.get(fam);
+      if (!f) {
+        f = { key: fam, base: baseCodeDisplay(it.code), name: clean(it.name), counts: new Map(), codes: [] };
+        families.set(fam, f);
+      }
+      f.counts.set(it.source, (f.counts.get(it.source) || 0) + 1);
+      /* Full member codes too (with parenthetical suffixes like
+         "V2440331(131-IC6)" / "-2" variants), so a typed full code — incl.
+         O↔0 and I↔1 / l↔1 typos — still gets its suggestion. */
+      var ck = normalizeCode(it.code);
+      if (ck && f.codes.indexOf(ck) < 0) f.codes.push(ck);
+    });
+    var out = [];
+    families.forEach(function (f) {
+      var baseN = normalizeCode(f.base);
+      var baseT = typoKey(f.base);
+      var codeHit = !!(qn && baseN.indexOf(qn) >= 0) || !!(qt.length >= 4 && baseT.indexOf(qt) >= 0);
+      if (!codeHit && qn) {
+        for (var fi = 0; fi < f.codes.length && !codeHit; fi++) {
+          if (f.codes[fi].indexOf(qn) >= 0) codeHit = true;
+          else if (qt.length >= 4 && typoKey(f.codes[fi]).indexOf(qt) >= 0) codeHit = true;
+        }
+      }
+      var nameHit = !hasDigit && f.name.toLowerCase().indexOf(ql) >= 0;
+      if (!codeHit && !nameHit) return;
+      var moldCount = 0;
+      f.counts.forEach(function (n) { if (n > moldCount) moldCount = n; });
+      out.push({ code: f.base, name: f.name, moldCount: moldCount, key: f.key, codeHit: codeHit });
+    });
+    out.sort(function (a, b) {
+      var sa = (a.key.indexOf(qn) === 0 || (qt.length >= 4 && typoKey(a.key).indexOf(qt) === 0)) ? 0 : 1;
+      var sb = (b.key.indexOf(qn) === 0 || (qt.length >= 4 && typoKey(b.key).indexOf(qt) === 0)) ? 0 : 1;
+      return (sa - sb) || ((b.codeHit ? 0 : 1) - (a.codeHit ? 0 : 1)) || (b.moldCount - a.moldCount) || a.code.localeCompare(b.code);
+    });
+    return out.slice(0, 8);
+  }
+
+  function findFamilyChoices(query, machine) {
+    var q = String(query || "").trim();
+    var empty = { choices: [], familySource: "", familyOtherFile: false, familyKey: "" };
+    if (!q) return empty;
+    var qFam = familyKey(q);
+    var qt = typoKey(q);
+    var familyRows = [];
+    var matchedKey = "";
+    var pool = searchableItems();
+    if (qFam) {
+      familyRows = pool.filter(function (r) {
+        var fk = familyKey(r.code);
+        return fk === qFam || (qt.length >= 4 && typoKey(fk) === qt);
+      });
+      if (familyRows.length) matchedKey = familyKey(familyRows[0].code) || qFam;
+    }
+    if (!familyRows.length) {
+      var qc = new Set(compactVariants(q));
+      if (qt.length >= 4) qc.add(qt);
+      var exact = pool.filter(function (r) {
+        return compactVariants(r.code).some(function (c) { return c !== "" && (qc.has(c) || (qt.length >= 4 && typoKey(c) === qt)); });
+      });
+      if (exact.length) {
+        var keys = new Set(exact.map(function (r) { return familyKey(r.code); }));
+        familyRows = pool.filter(function (r) { return keys.has(familyKey(r.code)); });
+        matchedKey = Array.from(keys).join(",");
+      }
+    }
+    if (!familyRows.length) return empty;
+
+    var bySource = new Map();
+    familyRows.forEach(function (r) {
+      var list = bySource.get(r.source) || [];
+      list.push(r);
+      bySource.set(r.source, list);
+    });
+    var sources = Array.from(bySource.keys());
+    var familySource = sources.slice().sort(function (a, b) {
+      return ((bySource.get(b) || []).length - (bySource.get(a) || []).length) || a.localeCompare(b);
+    })[0] || "";
+    var familyOtherFile = machine > 0 && sources.some(function (s) { return sourceRange(s) !== null; }) && !sources.some(function (s) { return inMachineRange(s, machine); });
+    var bestByMold = new Map();
+    sources.forEach(function (src) {
+      var fileRows = bySource.get(src) || [];
+      var fileMolds = assignMoldNumbers(fileRows);
+      var score = (inMachineRange(src, machine) ? 100000 : 0) + fileRows.length;
+      fileRows.forEach(function (row) {
+        var mold = fileMolds.get(row.id);
+        if (mold === undefined) return;
+        var prev = bestByMold.get(mold);
+        if (!prev || score > prev.score) bestByMold.set(mold, { row: row, score: score });
+      });
+    });
+    var choices = Array.from(bestByMold.entries()).sort(function (a, b) { return a[0] - b[0]; }).map(function (entry) {
+      return Object.assign({}, entry[1].row, { moldNumber: entry[0] });
+    });
+    return { choices: choices, familySource: familySource, familyOtherFile: familyOtherFile, familyKey: matchedKey };
+  }
+
+  function getLiveResults() {
+    var h = state.home;
+    var q = h.query.trim().toLowerCase();
+    var hasQuery = !!q;
+    if (!hasQuery && h.machine === null && !h.client) return [];
+    var pool = searchableItems();
+    var list;
+    if (hasQuery) {
+      list = pool.map(function (row) { return { row: row, rank: rankOf(row, q) }; }).filter(function (x) { return x.rank >= 0; });
+    } else {
+      list = pool.map(function (row) { return { row: row, rank: 5 }; });
+    }
+    if (h.client) list = list.filter(function (x) { return String(x.row.client || "").trim() === h.client; });
+    if (h.machine !== null) {
+      if (!hasQuery) list = list.filter(function (x) { return x.row.machines[String(h.machine)] !== undefined; });
+      else list.forEach(function (x) { x.tier = x.row.machines[String(h.machine)] !== undefined ? 0 : 2; });
+    }
+    if (hasQuery) {
+      list.sort(function (a, b) {
+        return (a.rank - b.rank) || ((a.tier || 0) - (b.tier || 0)) || a.row.source.localeCompare(b.row.source) || a.row.code.localeCompare(b.row.code) || (a.row.id - b.row.id);
+      });
+    } else {
+      list.sort(function (a, b) { return a.row.source.localeCompare(b.row.source) || a.row.code.localeCompare(b.row.code) || (a.row.id - b.row.id); });
+    }
+    return list.map(function (x) { return x.row; });
+  }
+
+  /* ── hero mold selector: mold numbers per source file ─────────── */
+  function rebuildMoldMaps() {
+    SOURCE_MOLD_BY_ID = new Map();
+    FAMILY_MOLD_BY_ID = new Map();
+    var pool = searchableItems();
+    var bySource = new Map();
+    var byFamily = new Map();
+    pool.forEach(function (it) {
+      if (!it.source) return;
+      var list = bySource.get(it.source);
+      if (!list) { list = []; bySource.set(it.source, list); }
+      list.push(it);
+      var fk = familyKey(it.code);
+      if (!fk) return;
+      var key = it.source + "\u0000" + fk;
+      var flist = byFamily.get(key);
+      if (!flist) { flist = []; byFamily.set(key, flist); }
+      flist.push(it);
+    });
+    bySource.forEach(function (rows) {
+      assignMoldNumbers(rows).forEach(function (mold, id) { SOURCE_MOLD_BY_ID.set(id, mold); });
+    });
+    byFamily.forEach(function (rows) {
+      assignMoldNumbers(rows).forEach(function (mold, id) { FAMILY_MOLD_BY_ID.set(id, mold); });
+    });
+  }
+  function sourceMoldOf(item) {
+    if (!item) return undefined;
+    return SOURCE_MOLD_BY_ID.get(Number(item.id));
+  }
+  function familyMoldOf(item) {
+    if (!item) return undefined;
+    return FAMILY_MOLD_BY_ID.get(Number(item.id));
+  }
+  function sortedMoldSet(set) {
+    return Object.keys(set).map(Number).sort(function (a, b) { return a - b; });
+  }
+  /* ── 3-step search: mold numbers for machine + query ───────────── */
+  /* Mold options for the current machine + query (shown only after
+     pressing 검색 with a machine picked).
+     - Query resolves to a family -> that family's mold numbers.
+     - Partial query matching several families -> union of their molds.
+     - Empty query -> every source mold recorded on the picked machine.
+     Each mold maps to its candidate item rows; when one mold has more
+     than one row, the user picks the item number before OK. */
+  function homeMoldPanelState() {
+    var h = state.home;
+    var machine = h.machine;
+    var q = h.query.trim();
+    var out = { options: [], map: {}, mode: "source", family: null };
+    if (machine === null) return out;
+    var map = {};
+    var mode = "source";
+    var fam = null;
+    var addChoice = function (c) {
+      var n = c.moldNumber == null ? 1 : Number(c.moldNumber);
+      if (!isFinite(n)) return;
+      var arr = map[n] = map[n] || [];
+      var dup = arr.some(function (x) { return Number(x.id) === Number(c.id); });
+      if (!dup) arr.push(c);
+    };
+    if (q) {
+      fam = findFamilyChoices(q, machine);
+      if (fam.choices.length) {
+        mode = "family";
+        fam.choices.forEach(addChoice);
+      } else {
+        /* partial code / name: merge the families the query suggests */
+        getSuggestions(q).forEach(function (s) {
+          findFamilyChoices(s.code, machine).choices.forEach(addChoice);
+        });
+        if (Object.keys(map).length) mode = "family";
+      }
+    }
+    if (!q) {
+      searchableItems().forEach(function (it) {
+        if (it.machines[String(machine)] === undefined) return;
+        var n = sourceMoldOf(it);
+        if (n === undefined) return;
+        (map[n] = map[n] || []).push(it);
+      });
+      mode = "machine";
+    } else if (mode !== "family") {
+      getLiveResults().forEach(function (it) {
+        var n = sourceMoldOf(it);
+        if (n === undefined) return;
+        (map[n] = map[n] || []).push(it);
+      });
+      mode = "source";
+    }
+    out.options = Object.keys(map).map(Number).filter(function (n) { return isFinite(n); }).sort(function (a, b) { return a - b; });
+    out.map = map;
+    out.mode = mode;
+    out.family = fam;
+    return out;
+  }
+  /* Candidates for one mold. Machine-only lists can carry the same item
+     code from two source-range files; keep one row per code, preferring
+     the file whose range covers the picked machine. */
+  function moldCandidateList(ps, n, machine) {
+    var arr = (ps && ps.map && ps.map[n]) ? ps.map[n].slice() : [];
+    if (!ps || ps.mode !== "machine") return arr;
+    var byCode = {};
+    var out = [];
+    arr.forEach(function (it) {
+      var key = normalizeCode(it.code) || ("#" + it.id);
+      var prev = byCode[key];
+      if (!prev) { byCode[key] = it; out.push(it); return; }
+      var prevIn = !!(sourceRange(prev.source) && inMachineRange(prev.source, machine));
+      var curIn = !!(sourceRange(it.source) && inMachineRange(it.source, machine));
+      if (!prevIn && curIn) {
+        byCode[key] = it;
+        var idx = out.indexOf(prev);
+        if (idx >= 0) out[idx] = it;
+      }
+    });
+    return out;
+  }
+  /* Kept for tests/debug: mold options for the current machine + query. */
+  function homeMoldState() {
+    var h = state.home;
+    if (h.machine === null) return { visible: false, options: [], mode: "source" };
+    var ps = homeMoldPanelState();
+    return { visible: true, options: ps.options, mode: ps.mode === "family" ? "family" : "source" };
+  }
+  /* Drop a picked mold that no longer exists for the current machine/query. */
+  function syncHomeMold() {
+    var h = state.home;
+    if (h.machine === null) {
+      h.mold = null;
+      h.pickedItemId = null;
+      return { visible: false, options: [], mode: "source" };
+    }
+    var ps = homeMoldPanelState();
+    if (h.mold !== null && ps.options.indexOf(h.mold) === -1) { h.mold = null; h.pickedItemId = null; }
+    if (h.pickedItemId !== null) {
+      var list = h.mold === null ? [] : moldCandidateList(ps, h.mold, h.machine);
+      var ok = list.some(function (x) { return Number(x.id) === Number(h.pickedItemId); });
+      if (!ok) h.pickedItemId = null;
+    }
+    return { visible: true, options: ps.options, mode: ps.mode === "family" ? "family" : "source" };
+  }
+  function filterResultsByMold(list, ms) {
+    var h = state.home;
+    if (h.mold === null) return list;
+    var useFamily = !!(ms && ms.mode === "family");
+    return list.filter(function (it) {
+      return (useFamily ? familyMoldOf(it) : sourceMoldOf(it)) === h.mold;
+    });
+  }
+  /* Step 2 result: item-number-only labels for a query searched without a machine. */
+  function matchCodeLabels(q) {
+    if (!q) return [];
+    var sug = getSuggestions(q);
+    if (sug.length) return sug.map(function (s) { return s.code; });
+    var seen = {};
+    var out = [];
+    getLiveResults().forEach(function (it) {
+      var b = baseCodeDisplay(it.code) || String(it.code || "").trim();
+      if (!b) return;
+      var k = normalizeCode(b);
+      if (seen[k]) return;
+      seen[k] = true;
+      out.push(b);
+    });
+    return out.slice(0, 30);
+  }
+  function itemNumberPanelHtml(q, codes) {
+    var html = '<div class="item-num-panel" id="item-num-panel">' +
+      '<p class="item-num-head">' + bi("home.itemListHead") + '</p>' +
+      '<div class="item-num-list" role="group" aria-label="' + attr(biText("home.itemListHead")) + '">';
+    codes.forEach(function (code) {
+      html += '<button type="button" class="item-num-chip" data-pick-code="' + attr(code) + '" aria-label="' + attr(biText("home.pickCodeAria", { code: code })) + '">' +
+        '<span class="suggestion-code">' + highlightHtml(code, q) + '</span></button>';
+    });
+    html += '</div><p class="step-hint">' + bi("home.itemPanelHint") + '</p></div>';
+    return html;
+  }
+  function moldOkBtnHtml(enabled) {
+    return '<button type="button" class="mold-ok-btn" id="mold-ok" data-action="mold-ok"' + (enabled ? '' : ' disabled') + ' aria-label="' + attr(biText("home.okBtn")) + '">' + bi("home.okBtn") + '</button>';
+  }
+  /* Step 2 result (machine picked) + Step 3: mold chips and the 확인 / OK button. */
+  function moldPanelHtml(ps) {
+    var h = state.home;
+    var q = h.query.trim();
+    var n = h.mold;
+    var hasMold = n !== null && ps.options.indexOf(n) !== -1;
+    var list = hasMold ? moldCandidateList(ps, n, h.machine) : [];
+    var picked = null;
+    if (hasMold && list.length === 1) picked = list[0];
+    else if (hasMold && list.length > 1) {
+      picked = list.filter(function (x) { return Number(x.id) === Number(h.pickedItemId); })[0] || null;
+    }
+    var canOk = !!picked;
+    var html = '<div class="mold-panel" id="mold-panel">' +
+      '<div class="mold-head"><h2 class="mold-panel-title">' + bi("home.moldTitle") + '</h2>' +
+      '<span class="mold-chosen" role="status">' + esc(hasMold ? biText("home.moldChosen", { n: n }) : "") + '</span></div>' +
+      '<p class="mold-panel-sub">' + bi("home.machineChosen", { m: h.machine }) + (q ? ' · “' + esc(q) + '”' : '') + '</p>' +
+      '<p class="mold-panel-hint">' + bi("home.moldPanelHint") + '</p>';
+    if (ps.mode === "family" && ps.family && ps.family.familyOtherFile) {
+      html += '<p class="other-file-note">' + bi("home.otherFile", { m: h.machine, src: shortSource(ps.family.familySource) }) + '</p>';
+    }
+    if (!ps.options.length) {
+      return html + '<p class="mold-empty">' + bi("home.moldEmpty") + '</p>' + moldOkBtnHtml(false) + '</div>';
+    }
+    html += '<div class="mold-chips mold-chips-panel" role="group" aria-label="' + attr(biText("home.moldGridAria")) + '">' +
+      ps.options.map(function (m) {
+        return '<button type="button" class="mold-chip" data-mold-pick="' + m + '" aria-pressed="' + (n === m ? "true" : "false") + '" aria-label="' + attr(biText("home.moldPickAria", { n: m })) + '">' + m + '</button>';
+      }).join("") + '</div>';
+    if (hasMold && list.length > 1) {
+      html += '<p class="mold-multi-hint">' + bi("home.multiItemHint") + '</p>' +
+        '<div class="mold-item-list" role="group" aria-label="' + attr(biText("home.itemListHead")) + '">' +
+        list.map(function (it) {
+          var on = Number(it.id) === Number(h.pickedItemId);
+          var code = clean(it.code) || ("#" + it.id);
+          return '<button type="button" class="mold-item-btn" data-pick-mold-item="' + it.id + '" aria-pressed="' + (on ? "true" : "false") + '" aria-label="' + attr(biText("home.pickCodeAria", { code: code })) + '">' + esc(code) + '</button>';
+        }).join("") + '</div>';
+    }
+    return html + moldOkBtnHtml(canOk) + '</div>';
+  }
+  /* Step 3: 확인 / OK -> open full Detail for the chosen (machine, mold[, item]). */
+  function confirmMoldPick() {
+    var h = state.home;
+    if (!h.submitted || h.machine === null || h.mold === null) return;
+    var ps = homeMoldPanelState();
+    if (ps.options.indexOf(h.mold) === -1) return;
+    var list = moldCandidateList(ps, h.mold, h.machine);
+    if (!list.length) return;
+    var row = null;
+    if (list.length === 1) row = list[0];
+    else row = list.filter(function (x) { return Number(x.id) === Number(h.pickedItemId); })[0] || null;
+    if (!row) return;
+    var note = "";
+    if (ps.mode === "family" && ps.family && ps.family.familyOtherFile) {
+      note = biText("home.otherFileShort", { m: h.machine, src: shortSource(ps.family.familySource) });
+    }
+    openDetail(row.id, h.machine, note, h.mold, ps.mode === "family");
+  }
+
+  /* ── app state ────────────────────────────────────────────────── */
+  var state = {
+    view: "home",
+    home: { query: "", machine: null, mold: null, pickedItemId: null, needMachine: false, client: "", visible: 40, choices: null, notfound: null, partial: null, suggOpen: false, error: "", submitted: false },
+    detail: { id: null, machine: 0, mold: null, note: "", query: "", showAllCols: true, fromChoices: false, psOpen: false },
+    standard: { id: null, showOriginal: false, machine: 0 },
+    stdZoom: { inline: 1, overlay: 1 },
+    dc: { pane: "items", side: "standard", query: "", visible: 60, savedMsg: "" },
+    editItem: { id: null, returnTo: "dataCenter", returnMachine: 0, returnMold: null, tab: "basic", draft: null, savedMsg: false },
+    editStandard: { id: null, returnTo: "dataCenter" },
+    checkSheet: { id: null, from: "detail" },
+    chkZoom: 1,
+    editCheck: { id: null, draft: null },
+    newCustom: { machines: [], photo: "", moldPhoto: "" }
+  };
+
+  /* ── toast / modal / zoom ─────────────────────────────────────── */
+  var toastTimer = null;
+  function toast(msg) {
+    var el = $("#toast");
+    if (!el) return;
+    el.textContent = asciiDigits(msg);
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.hidden = true; }, 2800);
+  }
+
+  function openModal(opts) {
+    var root = $("#modal-root");
+    root.innerHTML = '<div class="modal-backdrop" id="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">' +
+      '<h3 id="modal-title">' + (opts.titleHtml || esc(opts.title || "")) + '</h3>' +
+      '<div class="modal-body">' + opts.bodyHtml + '</div>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="modal-cancel">' + esc(opts.cancelLabel || biText("dc.cancel")) + '</button>' +
+      '<button type="button" class="btn btn-gold" id="modal-confirm">' + esc(opts.confirmLabel || biText("dc.ok")) + '</button></div></div></div>';
+    var close = function () { root.innerHTML = ""; };
+    $("#modal-cancel").addEventListener("click", close);
+    $("#modal-confirm").addEventListener("click", function () { close(); opts.onConfirm(); });
+    $("#modal-backdrop").addEventListener("click", function (e) { if (e.target.id === "modal-backdrop") close(); });
+    $("#modal-confirm").focus();
+  }
+
+  function closeZoom() { var z = $("#zoom-root"); if (z) z.innerHTML = ""; }
+
+  function openPhotoZoom(src, code) {
+    var z = $("#zoom-root");
+    z.innerHTML = '<div class="zoom-backdrop" id="photo-zoom"><div class="zoom-top"><span class="mono bold">' + esc(code) + '</span>' +
+      '<button type="button" class="zoom-close" data-action="close-zoom" aria-label="' + attr(biText("detail.zoomCloseAria")) + '">× ' + esc(biText("detail.zoomClose")) + '</button></div>' +
+      '<div class="zoom-body"><img src="' + attr(src) + '" alt="' + attr(biText("detail.zoomAlt", { code: code })) + '"></div></div>';
+    var bd = $("#photo-zoom");
+    if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "photo-zoom") closeZoom(); });
+  }
+
+  /* ── navigation ───────────────────────────────────────────────── */
+  function goHome() { state.view = "home"; state.detail.id = null; closeZoom(); render(); window.scrollTo(0, 0); }
+  function openDataCenter() { state.view = "dataCenter"; state.dc.pane = "items"; state.dc.side = "standard"; state.dc.visible = 60; state.dc.savedMsg = ""; closeZoom(); render(); window.scrollTo(0, 0); }
+  function openDetail(id, machine, note, mold, fromChoices) {
+    state.detail = {
+      id: Number(id), machine: machine || 0, mold: mold == null ? null : mold, note: note || "",
+      query: (state.home.query || "").trim(), showAllCols: true, fromChoices: !!fromChoices, psOpen: false
+    };
+    state.home.suggOpen = false;
+    state.view = "detail";
+    closeZoom();
+    render();
+    window.scrollTo(0, 0);
+  }
+  function backFromDetail() {
+    state.view = "home";
+    state.detail.id = null;
+    /* A 1-mold item skipped the mold panel — going back must not drop the
+       user into that unnecessary panel: return to the clean search screen. */
+    if (state.home.submitted) {
+      try {
+        var psBack = homeMoldPanelState();
+        if (psBack.options.length <= 1) { state.home.submitted = false; state.home.mold = null; state.home.pickedItemId = null; }
+      } catch (e) {}
+    }
+    render();
+    if (state.home.submitted) {
+      setTimeout(function () { var el = $("#search-results"); if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" }); }, 60);
+    } else {
+      window.scrollTo(0, 0);
+    }
+  }
+  function openStandard(id, machine) { state.standard = { id: Number(id), showOriginal: false, machine: Number(machine) || 0 }; state.stdZoom.inline = 1; state.stdZoom.overlay = 1; state.view = "standard"; closeZoom(); render(); window.scrollTo(0, 0); }
+  function backFromStandard() {
+    var st = state.standard || {};
+    if (st.fromEditor && st.id != null) {
+      var ed = state.editItem;
+      ed.id = Number(st.id);
+      ed.returnTo = "dataCenter";
+      ed.tab = st.editorTab || "basic";
+      ed.draft = null;
+      ed.savedMsg = true;
+      state.view = "editItem";
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
+    if (st.fromNew) {
+      state.view = "dataCenter";
+      state.dc.pane = "items";
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
+    state.view = "detail";
+    state.detail.id = state.standard.id;
+    render();
+    window.scrollTo(0, 0);
+  }
+  function openItemEditor(id, returnTo) {
+    if (id == null || !ITEM_BY_ID.get(Number(id))) { openNewCustom(); return; }
+    var ed = state.editItem;
+    ed.id = Number(id);
+    ed.returnMachine = state.detail.machine || 0;
+    ed.returnMold = state.detail.mold == null ? null : state.detail.mold;
+    ed.returnTo = returnTo || "dataCenter";
+    ed.tab = "basic";
+    ed.draft = null;
+    ed.savedMsg = false;
+    state.view = "editItem";
+    closeZoom();
+    render();
+    window.scrollTo(0, 0);
+  }
+  /* 2026-12-25 #9628 — 입력 / 수정 inside the Detail 인젝션 압,속 card: open
+     this item's 기계 조건 (성형조건표 1P → 작업 조건표) editor on the SAME
+     active machine and scroll straight to #injps-card (inj_ps section).
+     Saves through the existing inj_ps_patch:<itemId> no-duplication path. */
+  function openInjPsEditor(id, machine) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return;
+    var m = Math.round(Number(machine)) || 0;
+    var backMachine = state.detail.machine || 0;
+    var backMold = state.detail.mold == null ? null : state.detail.mold;
+    openItemEditor(item.id, "detail");
+    var ed = state.editItem;
+    ed.returnMachine = backMachine;
+    ed.returnMold = backMold;
+    ed.tab = "p1";
+    if (!ed.draft) ed.draft = buildEditorDraft(item.id);
+    if (isValidMachineNo(m)) ed.draft.cond.machine = m;
+    render();
+    var condDetails = $(".ed-more-cond");
+    if (condDetails) condDetails.open = true;
+    var card = $("#injps-card");
+    if (card && card.scrollIntoView) {
+      try { card.scrollIntoView({ block: "start" }); } catch (e) { card.scrollIntoView(); }
+    }
+  }
+  function openStandardEditor(id) {
+    state.editStandard = { id: Number(id), returnTo: "dataCenter" };
+    state.view = "editStandard";
+    render();
+    window.scrollTo(0, 0);
+  }
+  function openCheckSheet(id, from) {
+    state.checkSheet = { id: Number(id), from: from === "standard" ? "standard" : "detail" };
+    state.chkZoom = 1;
+    state.view = "checkSheet";
+    closeZoom();
+    render();
+    window.scrollTo(0, 0);
+  }
+  function backFromCheck() {
+    if (state.checkSheet.from === "standard") {
+      state.standard.id = state.checkSheet.id;
+      state.view = "standard";
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
+    state.view = "detail";
+    state.detail.id = state.checkSheet.id;
+    render();
+    window.scrollTo(0, 0);
+  }
+  function openCheckEditor(id) {
+    state.editCheck = { id: Number(id), draft: null };
+    state.view = "editCheck";
+    closeZoom();
+    render();
+    window.scrollTo(0, 0);
+  }
+  function openNewCustom() {
+    state.newCustom = { machines: [], photo: "", moldPhoto: "" };
+    state.view = "newCustom";
+    closeZoom();
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     HOME / SEARCH
+     ═══════════════════════════════════════════════════════════════ */
+  var homeEls = null;
+
+  function renderHome() {
+    var app = $("#app");
+    var h = state.home;
+    if (h.client) h.client = "";
+
+    app.innerHTML = '<div class="home-shell" id="home-shell"><main class="page home-page">' +
+      '<header class="home-hero">' +
+        '<div class="home-brand"><div class="home-logo-pill"><img class="home-logo" src="' + attr(window.__SHINSUNG_LOGO__ || "") + '" alt="SHINSUNG" decoding="async"><img class="home-logo home-logo-light" src="' + attr(window.__SHINSUNG_LOGO_LIGHT__ || window.__SHINSUNG_LOGO__ || "") + '" alt="SHINSUNG" decoding="async"></div></div>' +
+        '<div class="home-top">' +
+          '<div class="hero-head"><h1 class="hero-title">' + bi("app.title") + '</h1><p class="hero-sub">' + bi("app.subtitle") + '</p></div>' +
+          '<div class="home-top-actions">' +
+            langPillHtml(false) +
+            '<button type="button" class="dc-open-btn" data-action="open-dc" aria-label="' + attr(biText("home.dcAria")) + '"><span class="plus" aria-hidden="true">＋</span>' + bi("home.dc") + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</header>' +
+      '<form class="search-card" id="search-form" novalidate>' +
+        '<label class="search-label" for="item-number">' + bi("home.searchLabel") + '</label>' +
+        '<div class="search-wrap">' +
+          '<input id="item-number" class="search-input" type="search" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" enterkeyhint="search" placeholder="' + attr(biText("home.searchPlaceholder")) + '" role="combobox" aria-expanded="false" aria-controls="suggestions" aria-label="' + attr(biText("home.searchAria")) + '" value="' + attr(h.query) + '">' +
+          '<div id="suggestions" class="suggestions" role="listbox" aria-label="' + attr(biText("home.suggestHead")) + '" hidden></div>' +
+        '</div>' +
+        '<div class="machine-head"><p>' + bi("home.machineHead") + ' <span class="gold">' + bi("home.machineRange") + '</span></p><span id="machine-chosen" class="machine-chosen" role="status"></span></div>' +
+        '<div class="machine-grid" id="machine-grid" role="group" aria-label="' + attr(biText("home.machineGridAria")) + '">' +
+          MACHINES.map(function (m) {
+            return '<button type="button" class="machine-btn" data-machine="' + m + '" aria-pressed="' + (h.machine === m ? "true" : "false") + '" aria-label="' + attr(biText("home.machineAria", { m: m })) + '">' + m + '<span class="unit">호기</span></button>';
+          }).join("") +
+        '</div>' +
+        '<div class="mold-picker" id="mold-picker" hidden></div>' +
+        '<p class="step-hint" id="step-hint"' + (h.needMachine && h.machine === null ? '' : ' hidden') + '>' + bi("home.pickMachineNext") + '</p>' +
+        '<p class="form-error" id="home-error" role="alert"' + (h.error ? "" : " hidden") + '>' + esc(h.error || "") + '</p>' +
+        '<button type="submit" class="search-btn" id="search-submit">' + bi("home.searchBtn") + '</button>' +
+      '</form>' +
+      '<section class="results" id="search-results" hidden></section>' +
+      /* #10346 / #10355 — crisp creator credit, Home footer only (never on printed A4 forms) */
+      '<footer class="credit-line home-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">SHINSUNG</span></footer>' +
+      '</main></div>';
+
+    homeEls = {
+      shell: $("#home-shell"), form: $("#search-form"), input: $("#item-number"), sugg: $("#suggestions"),
+      machineChosen: $("#machine-chosen"), moldPicker: $("#mold-picker"), stepHint: $("#step-hint"), error: $("#home-error"), results: $("#search-results")
+    };
+
+    homeEls.form.addEventListener("submit", function (e) { e.preventDefault(); submitHomeSearch(); });
+    homeEls.input.addEventListener("input", function (e) {
+      h.query = e.target.value;
+      h.choices = null; h.notfound = null; h.partial = null; h.error = "";
+      h.mold = null; h.pickedItemId = null; h.needMachine = false;
+      h.visible = 40; h.suggOpen = true; h.submitted = false;
+      updateHomeUI();
+    });
+    homeEls.input.addEventListener("focus", function () { if (h.query.trim().length >= 2) { h.suggOpen = true; updateSuggestions(); } });
+    homeEls.input.addEventListener("blur", function () { setTimeout(function () { h.suggOpen = false; updateSuggestions(); }, 160); });
+    homeEls.input.addEventListener("keydown", function (e) { if (e.key === "Escape") { h.suggOpen = false; updateSuggestions(); } });
+    homeEls.sugg.addEventListener("mousedown", function (e) { e.preventDefault(); });
+    homeEls.sugg.addEventListener("click", function (e) {
+      var btn = e.target.closest ? e.target.closest(".suggestion") : null;
+      if (!btn) return;
+      /* Step 1 result: tapping a suggested item number only fills the
+         search box and points the user to the machine grid — the mold
+         panel appears after 검색 is pressed with a machine. */
+      h.query = btn.getAttribute("data-suggest") || "";
+      homeEls.input.value = h.query;
+      h.suggOpen = false; h.choices = null; h.notfound = null; h.partial = null; h.visible = 40; h.error = "";
+      h.mold = null; h.pickedItemId = null; h.submitted = false; h.needMachine = !!h.query;
+      updateHomeUI();
+      scrollMachineGrid();
+    });
+
+    updateHomeUI();
+  }
+
+  function updateSuggestions() {
+    if (!homeEls) return;
+    var h = state.home;
+    var q = h.query.trim();
+    var box = homeEls.sugg;
+    if (!h.suggOpen || q.length < 2) {
+      box.hidden = true; box.innerHTML = "";
+      homeEls.input.setAttribute("aria-expanded", "false");
+      return;
+    }
+    var list = getSuggestions(q);
+    box.hidden = false;
+    homeEls.input.setAttribute("aria-expanded", "true");
+    var html = '<p class="suggestions-head">' + bi("home.suggestHead") + '</p>';
+    if (!list.length) {
+      html += '<p class="suggestions-empty">' + bi("home.suggestEmpty") + '</p>';
+    } else {
+      html += list.map(function (s) {
+        /* Only the item number/code is shown in each suggestion row, with the
+           match highlighted; clicking still selects the exact item code
+           through data-suggest. */
+        return '<button type="button" class="suggestion" data-suggest="' + attr(s.code) + '" role="option" aria-selected="' + (q === s.code ? "true" : "false") + '" aria-label="' + attr(s.code) + '">' +
+          '<span class="suggestion-code">' + highlightHtml(s.code, q) + '</span>' +
+          '</button>';
+      }).join("");
+    }
+    box.innerHTML = html;
+  }
+
+  function updateHomeUI() {
+    if (!homeEls) return;
+    var h = state.home;
+    var moldState = syncHomeMold();
+    /* Home always stays dark navy — even when the 금형 선택 panel opens
+       underneath — so the background never flashes colour when a mold
+       number is requested, and the transparent orange S + white SHINSUNG
+       logo stays crisp and consistent. */
+    homeEls.shell.classList.remove("light");
+    $$(".machine-btn", homeEls.shell).forEach(function (b) {
+      b.setAttribute("aria-pressed", Number(b.getAttribute("data-machine")) === h.machine ? "true" : "false");
+    });
+    homeEls.machineChosen.textContent = h.machine !== null ? biText("home.machineChosen", { m: h.machine }) : "";
+    /* The hero mold row stays hidden: mold numbers are offered only in
+       the Step-2 panel under the card after 검색 is pressed. */
+    if (homeEls.moldPicker) {
+      homeEls.moldPicker.hidden = true;
+      homeEls.moldPicker.innerHTML = "";
+    }
+    if (homeEls.stepHint) {
+      var showHint = !!(h.needMachine && h.machine === null);
+      homeEls.stepHint.hidden = !showHint;
+      homeEls.stepHint.innerHTML = showHint ? bi("home.pickMachineNext") : "";
+    }
+    homeEls.error.hidden = !h.error;
+    homeEls.error.textContent = h.error || "";
+    updateSuggestions();
+    updateHomeResults();
+  }
+
+  function liveValueBadge(item, machine) {
+    var mv = machineValueFor(selfMergedRow(item), machine, ALL_MACHINE_ROWS);
+    var cls = !mv.estimated ? "recorded" : (mv.value !== null ? "estimate" : "none");
+    var val = mv.value === null ? "—" : (mv.estimated ? "≈" + mv.value : String(mv.value));
+    return '<span class="live-val ' + cls + '" title="' + attr(mv.basis) + '"><span class="mno">' + machine + '호기</span><span class="mval">' + esc(val) + '</span></span>';
+  }
+
+  function updateHomeResults() {
+    if (!homeEls) return;
+    var h = state.home;
+    var sec = homeEls.results;
+    /* Nothing appears under the hero card until the user submits 검색
+       (button / Enter). Typing or picking a machine alone never opens
+       the list or flips the theme. */
+    /* No data without BOTH a chosen machine and an entered item number/
+       name: while either is missing nothing is shown under the card. */
+    if (!h.submitted || h.machine === null || !h.query.trim()) {
+      sec.hidden = true; sec.innerHTML = "";
+      return;
+    }
+    /* Step 2b — machine picked: clean mold selection panel only. */
+    if (h.notfound) {
+      var nf = h.notfound;
+      var msg = String(nf.code || "").trim()
+        ? bi("home.notFoundWithMachine", { code: nf.code, m: nf.machine })
+        : bi("home.notFoundFilter");
+      sec.innerHTML = '<div class="message-card"><h2>' + bi("home.notFoundTitle") + '</h2><p>' + msg + '</p></div>';
+      sec.hidden = false;
+      return;
+    }
+    var ps = homeMoldPanelState();
+    sec.innerHTML = moldPanelHtml(ps);
+    sec.hidden = false;
+  }
+
+  function scrollHomeResults() {
+    setTimeout(function () {
+      var el = $(".search-card");
+      var res = $("#search-results");
+      if (res && !res.hidden) el = res;
+      if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+  }
+
+  function scrollMachineGrid() {
+    setTimeout(function () {
+      var el = $("#machine-grid");
+      if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 60);
+  }
+
+  function scrollItemInput() {
+    setTimeout(function () {
+      var el = $("#item-number");
+      if (!el) return;
+      if (el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (el.focus) el.focus();
+    }, 60);
+  }
+
+  /* Step 3a — tapping an item number in the results panel fills the box
+     and scrolls gently to the machine grid (71–90호기). */
+  function pickItemCodeIntoSearch(code) {
+    var h = state.home;
+    h.query = code;
+    if (homeEls && homeEls.input) homeEls.input.value = code;
+    h.choices = null; h.notfound = null; h.partial = null; h.error = "";
+    h.mold = null; h.pickedItemId = null;
+    h.submitted = false; h.suggOpen = false; h.needMachine = !!code;
+    updateHomeUI();
+    scrollMachineGrid();
+  }
+
+  function submitHomeSearch() {
+    var h = state.home;
+    var q = h.query.trim();
+    h.error = "";
+    h.suggOpen = false;
+    h.needMachine = false;
+    /* Both an item number/name and a machine (71–90호기) are required:
+       검색 never shows any data until BOTH are given. */
+    h.choices = null; h.partial = null; h.notfound = null;
+    if (!q && h.machine === null) {
+      /* Nothing entered yet. */
+      h.submitted = false;
+      h.pickedItemId = null; h.mold = null;
+      h.needMachine = false;
+      h.error = biText("home.errEmpty");
+      updateHomeUI();
+      return;
+    }
+    if (!q) {
+      /* Machine chosen but no item number/name yet — never open the mold
+         panel without an item; ask for the item and focus the search box. */
+      h.submitted = false;
+      h.pickedItemId = null; h.mold = null;
+      h.needMachine = false;
+      h.error = biText("home.errNeedItem");
+      updateHomeUI();
+      scrollItemInput();
+      return;
+    }
+    if (h.machine === null) {
+      /* Item number/name entered but no machine chosen yet. */
+      h.submitted = false;
+      h.pickedItemId = null; h.mold = null;
+      h.needMachine = true;
+      h.error = "";
+      updateHomeUI();
+      scrollMachineGrid();
+      return;
+    }
+    syncHomeMold();
+    /* Machine picked: show the clean mold selection panel (Step 2). */
+    var ps = homeMoldPanelState();
+    if (q && !ps.options.length) {
+      h.notfound = { code: q, machine: h.machine };
+      h.choices = null; h.partial = null;
+      h.mold = null; h.pickedItemId = null;
+      h.submitted = true;
+      updateHomeUI();
+      scrollHomeResults();
+      return;
+    }
+    /* 1-mold item: when the query resolves to a single unique item +
+       mold, skip the mold selection panel and open Detail right away. */
+    if (ps.options.length === 1) {
+      var soloList = moldCandidateList(ps, ps.options[0], h.machine);
+      if (soloList.length === 1) {
+        var soloNote = "";
+        if (ps.mode === "family" && ps.family && ps.family.familyOtherFile) {
+          soloNote = biText("home.otherFileShort", { m: h.machine, src: shortSource(ps.family.familySource) });
+        }
+        h.notfound = null; h.choices = null; h.partial = null;
+        h.mold = ps.options[0];
+        h.pickedItemId = soloList[0].id;
+        h.submitted = true;
+        openDetail(soloList[0].id, h.machine, soloNote, ps.options[0], ps.mode === "family");
+        return;
+      }
+    }
+    h.notfound = null; h.choices = null; h.partial = null;
+    h.submitted = true;
+    updateHomeUI();
+    scrollHomeResults();
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     DETAIL VIEW
+     ═══════════════════════════════════════════════════════════════ */
+  var HEADER_LABELS = new Set(["품번", "품명", "고무", "노즐파이", "차종", "거래처", "C/V"]);
+  var CHEOL_STARTERS = new Set(["내철", "외철", "중철", "알"]);
+  var CHEOL_ATTRS = new Set(["O", "X", "플라", "알B", "알", "알늄", "단지", "디핑"]);
+  function isHeaderLabel(v) { return v.charAt(v.length - 1) === ":" || HEADER_LABELS.has(v.replace(/\s+/g, "")); }
+  function isCheolAttr(v) { return CHEOL_ATTRS.has(v) || /^[A-Za-z]\d{5,}$/.test(v) || /CRB|HRB/.test(v); }
+
+  function extractHeaderItems(grid) {
+    if (!Array.isArray(grid)) return [];
+    var headerIdx = -1;
+    for (var r = 0; r < Math.min(grid.length, 10); r++) {
+      var row = grid[r] || [];
+      if (row.some(function (cell) { var c = clean(cell); return c.replace(/\s+/g, "") === "구분" || c.indexOf("업체표준") >= 0; })) { headerIdx = r; break; }
+    }
+    if (headerIdx <= 0) return [];
+    var items = [];
+    var seen = new Set();
+    var push = function (item) {
+      var key = item.label.replace(/[\s:]+/g, "") + "|" + item.value.replace(/\s+/g, " ").trim();
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push(item);
+    };
+    for (var ri = 0; ri < headerIdx; ri++) {
+      var cells = (grid[ri] || []).map(function (cell) { return clean(cell); });
+      var consumed = new Set();
+      cells.forEach(function (v, c) {
+        if (!v || !isHeaderLabel(v)) return;
+        consumed.add(c);
+        var value = "";
+        for (var n = c + 1; n < cells.length; n++) {
+          var nv = cells[n] || "";
+          if (!nv) continue;
+          if (isHeaderLabel(nv)) break;
+          value = nv;
+          consumed.add(n);
+          break;
+        }
+        push({ label: v, value: value });
+      });
+      var tokens = cells.filter(function (v, c) { return v && !consumed.has(c); });
+      for (var i = 0; i < tokens.length; i++) {
+        var token = tokens[i] || "";
+        if (!token) continue;
+        if (!CHEOL_STARTERS.has(token) && (/^[xX]$/.test(token) || /^[가-힣]$/.test(token))) continue;
+        if (CHEOL_STARTERS.has(token)) {
+          var parts = [token];
+          while (i + 1 < tokens.length && isCheolAttr(tokens[i + 1] || "")) { i++; parts.push(tokens[i] || ""); }
+          push({ label: "", value: parts.join(" ") });
+        } else {
+          push({ label: "", value: token });
+        }
+      }
+    }
+    return items;
+  }
+
+  function isMarkerCell(v) { return /^[가-힣]$/.test(v) || /^[xX]$/.test(v); }
+
+  /* 2026-12-25 (#9195): the Excel condition table writes the group label
+     (위치설정 / 기능설정 / 시간설정 / 온도설정) in column 0 of the row that
+     starts the group. The detail view lifts each group label into its own
+     full-width header row with every child directly beneath it. In the
+     workbook the row 사출시간 sat above the 시간설정 label (so it looked like
+     a 기능설정 row) — it is a time value and is regrouped under 시간설정.
+     성형중가스 exists in both 기능설정 and 시간설정 and stays where its row
+     was. Cell values are never changed — only which group a row sits under.
+     2026-12-25 (#9506/#9518): the single 위치설정 section is split into
+     사출위치 (고무주입량 … 보압위치) and 사이드 위치 (상승위치 … 가스빼기위치);
+     row order, row count and every cell stay verbatim. */
+  var GRID_GROUP_ORDER = ["사출위치", "사이드 위치", "기능설정", "시간설정", "온도설정"];
+  var GRID_LEGACY_GROUPS = ["위치설정", "사이드설정"];
+  var GRID_ROW_GROUP = {
+    "고무주입량": "사출위치", "공사출량": "사출위치", "1차위치": "사출위치", "2차위치": "사출위치",
+    "3차위치": "사출위치", "보압위치": "사출위치",
+    "상승위치": "사이드 위치", "저속상승": "사이드 위치", "저속하강": "사이드 위치",
+    "하강위치": "사이드 위치", "가스빼기위치": "사이드 위치",
+    "사출후가스": "기능설정", "사출중가스1차": "기능설정", "사출중가스2차": "기능설정", "사출중가스3차": "기능설정",
+    "사출시간": "시간설정", "보압시간": "시간설정", "차지시간": "시간설정", "성형시간": "시간설정",
+    "가스빼기시간": "시간설정", "진공시간": "시간설정",
+    "상열판": "온도설정", "하열판": "온도설정", "챔버": "온도설정", "스크류": "온도설정",
+    "상금형": "온도설정", "하금형": "온도설정"
+  };
+  var GRID_TWICE_LABELS = { "성형중가스": true }; /* appears in 기능설정 and 시간설정 — keep the row's own section */
+  var GRID_HIGHLIGHT_LABELS = ["상금형", "하금형"];
+  var GRID_GROUP_NAME_RE = /^[가-힣]+설정$/;
+  /* A source-workbook group label (위치설정/사이드설정/기능설정/…) or one of
+     the displayed section names (사출위치/사이드 위치/…). */
+  function isGridGroupLabel(t) {
+    return GRID_GROUP_ORDER.indexOf(t) >= 0 || GRID_LEGACY_GROUPS.indexOf(t) >= 0 || GRID_GROUP_NAME_RE.test(t);
+  }
+
+  function buildGridSections(bodyRows) {
+    if (!Array.isArray(bodyRows) || bodyRows.length < 4) return null;
+    var norm = function (v) { return clean(v).replace(/\s+/g, ""); };
+    var isGroupName = function (t) { return isGridGroupLabel(t); };
+    var hasGroup = false;
+    for (var i = 2; i < bodyRows.length; i++) {
+      if (isGridGroupLabel(norm((bodyRows[i] || [])[0]))) { hasGroup = true; break; }
+    }
+    if (!hasGroup) return null;
+    var sections = [], byName = {}, curName = GRID_GROUP_ORDER[0];
+    var ensure = function (name) {
+      if (!byName[name]) { byName[name] = { name: name, rows: [] }; sections.push(byName[name]); }
+      return byName[name];
+    };
+    for (var r = 2; r < bodyRows.length; r++) {
+      var row = bodyRows[r] || [];
+      var g0 = norm(row[0]);
+      var headerRow = isGroupName(g0);
+      if (headerRow) { curName = g0; ensure(curName); if (!norm(row[1])) continue; }
+      var label = norm(row[1]);
+      var target = curName;
+      var canon = label && GRID_ROW_GROUP[label];
+      if (canon && !GRID_TWICE_LABELS[label]) target = canon;
+      ensure(target).rows.push(row);
+    }
+    var ordered = GRID_GROUP_ORDER.map(function (n) { return byName[n]; }).filter(Boolean)
+      .concat(sections.filter(function (s) { return GRID_GROUP_ORDER.indexOf(s.name) < 0; }));
+    return { head: bodyRows.slice(0, 2), sections: ordered.filter(function (s) { return s.rows.length; }) };
+  }
+
+  function renderGridTable(grid, query, highlightMachine, showAllCols) {
+    var maxCols = 0;
+    grid.forEach(function (row) { if (row.length > maxCols) maxCols = row.length; });
+    if (!grid.length || maxCols === 0) return '<p class="grid-empty">' + bi("detail.gridEmpty") + '</p>';
+
+    var focusCols = null;
+    if (highlightMachine > 0) {
+      var machineCol = -1, standardCol = -1;
+      grid.slice(0, 8).forEach(function (row) {
+        row.forEach(function (cell, c) {
+          var v = clean(cell);
+          if (v === highlightMachine + "호기") machineCol = c;
+          if (v.indexOf("업체표준") >= 0) standardCol = c;
+        });
+      });
+      if (machineCol >= 0) {
+        var cols = [0, 1];
+        if (standardCol > 1) cols.push(standardCol);
+        for (var c2 = machineCol; c2 < Math.min(machineCol + 3, maxCols); c2++) if (cols.indexOf(c2) < 0) cols.push(c2);
+        focusCols = cols;
+      }
+    }
+    var headerIdx = -1;
+    for (var r0 = 0; r0 < Math.min(grid.length, 10); r0++) {
+      var row0 = grid[r0] || [];
+      if (row0.some(function (cell) { var c = clean(cell); return c.replace(/\s+/g, "") === "구분" || c.indexOf("업체표준") >= 0; })) { headerIdx = r0; break; }
+    }
+    var headerItems = extractHeaderItems(grid);
+    var machinesInGrid = [];
+    var firstMachineCol = -1;
+    if (headerIdx >= 0) {
+      (grid[headerIdx] || []).forEach(function (cell, c) {
+        var m = clean(cell).match(/^(\d{2})호기$/);
+        if (m && m[1]) { machinesInGrid.push(Number(m[1])); if (firstMachineCol < 0) firstMachineCol = c; }
+      });
+    }
+    var bodyRows = (headerIdx > 0 ? grid.slice(headerIdx) : grid).filter(function (row) { return row.some(function (cell) { return clean(cell); }); });
+    var wantedCols = focusCols && !showAllCols ? focusCols : Array.from({ length: maxCols }, function (_, c) { return c; });
+    var cols = wantedCols.filter(function (c) { return bodyRows.some(function (row) { return clean(row[c] || ""); }); });
+
+    var html = '';
+    if (headerItems.length) {
+      html += '<div class="header-chip-panel">' + headerItems.map(function (item) {
+        if (item.label) {
+          return '<span class="hc"><span class="hcl">' + esc(item.label) + '</span> <span class="hcv">' + highlightHtml(item.value || "—", query) + '</span></span>';
+        }
+        return '<span class="hcw">' + highlightHtml(item.value, query) + '</span>';
+      }).join("") + '</div>';
+    }
+    if (focusCols) {
+      var msg = showAllCols
+        ? (machinesInGrid.length > 1 ? bi("detail.gridAllRange", { range: Math.min.apply(null, machinesInGrid) + "–" + Math.max.apply(null, machinesInGrid) }) : bi("detail.gridAll"))
+        : bi("detail.gridOnly", { m: highlightMachine });
+      /* 2026-12-25 #9628 — 압력·속도 pill sits right beside 내 호기만 보기 and
+         toggles the in-fold 인젝션 압,속 panel (active while the card shows). */
+      var psOn = injPsCardShown(state.detail.id, highlightMachine);
+      html += '<div class="grid-meta"><p>' + msg + '</p><div class="grid-meta-btns">' +
+        '<button type="button" class="grid-toggle" data-action="toggle-grid-cols">' + bi(showAllCols ? "detail.onlyMyMech" : "detail.showAllCols") + '</button>' +
+        '<button type="button" class="grid-toggle grid-toggle-ps' + (psOn ? " is-on" : "") + '" data-action="toggle-injps" aria-pressed="' + (psOn ? "true" : "false") + '" aria-label="' + attr(biText("injps.btnAria")) + '">' + bi("injps.btn") + '</button>' +
+        '</div></div>';
+      if (state.detail.psOpen) html += injPsPanelHtml(state.detail.id, highlightMachine) + gasPsPanelHtml(state.detail.id, highlightMachine);
+    }
+    html += '<div class="grid-wrap"><table class="grid-table"><tbody>';
+    var normCell = function (v) { return clean(v).replace(/\s+/g, ""); };
+    var cellText = function (v) {
+      var raw = String(v == null ? "" : v).replace(/\\n/g, "\n").split("\n").map(function (line) { return line.trim().replace(/\s{2,}/g, " "); }).join("\n").trim();
+      /* Raw Excel float tails (e.g. 0.00666666666666667 from a stored
+         formula) are rounded for display; clean 3-decimal values are kept
+         verbatim. */
+      if (/^-?\d+\.\d{6,}$/.test(raw)) raw = String(Number(Number(raw).toPrecision(3)));
+      return raw;
+    };
+    var cellHtml = function (row, c, r, tdClass) {
+      var raw = cellText(row[c]);
+      var value = r >= 2 && firstMachineCol >= 0 && c >= firstMachineCol && isMarkerCell(raw) ? "" : raw;
+      return '<td' + (tdClass ? ' class="' + tdClass + '"' : '') + '>' + highlightHtml(value, query) + '</td>';
+    };
+    var rowHtml = function (row, r, trClass) {
+      var out = '<tr class="' + trClass + '">';
+      cols.forEach(function (c, ci) {
+        var isFocusCol = focusCols !== null && c >= firstMachineCol && focusCols.indexOf(c) >= 0;
+        var tdClass = ci === 0 ? "g-first" : (isFocusCol && r >= 2 ? "g-focus" : "");
+        out += cellHtml(row, c, r, tdClass);
+      });
+      return out + '</tr>';
+    };
+    var plan = headerIdx >= 0 ? buildGridSections(bodyRows) : null;
+    if (plan) {
+      plan.head.forEach(function (row, r) { html += rowHtml(row, r, "g-head"); });
+      /* In section mode the group label is its own header row, so the narrow
+         group column of the child rows is merged into the item-label cell.
+         That label cell is the first cell in its row and stays pinned while
+         the machine columns scroll sideways (same sticky mechanics as g-first). */
+      var lead = cols.length >= 2 && cols[0] === 0 && cols[1] === 1;
+      plan.sections.forEach(function (sec) {
+        html += '<tr class="g-group"><td class="g-first g-group-label">' + esc(sec.name) + '</td>' +
+          (cols.length > 1 ? '<td class="g-group-fill" colspan="' + (cols.length - 1) + '"></td>' : '') + '</tr>';
+        sec.rows.forEach(function (row, i) {
+          var label = normCell(row[1]);
+          var hl = GRID_HIGHLIGHT_LABELS.indexOf(label) >= 0;
+          var trClass = hl ? "g-hl" : (i % 2 === 1 ? "g-alt" : "");
+          if (!lead) {
+            var cells = row.slice();
+            if (cells.length && isGridGroupLabel(normCell(cells[0]))) cells[0] = "";
+            html += rowHtml(cells, 2 + i, trClass);
+            return;
+          }
+          /* A few sheets carry a label-less memo row after 하금형 (e.g. "하좌");
+             in "내 호기만 보기" its column can be hidden, leaving an empty row.
+             Keep it only when something is visible. */
+          var visible = !!clean(row[1]);
+          for (var cj = 2; !visible && cj < cols.length; cj++) if (cellText(row[cols[cj]])) visible = true;
+          if (!visible) return;
+          var out = '<tr class="' + trClass + '"><td colspan="2" class="g-first g-label">' + highlightHtml(cellText(row[1]), query) + '</td>';
+          for (var ci = 2; ci < cols.length; ci++) {
+            var c = cols[ci];
+            var isFocusCol = focusCols !== null && c >= firstMachineCol && focusCols.indexOf(c) >= 0;
+            out += cellHtml(row, c, 2 + i, isFocusCol ? "g-focus" : "");
+          }
+          html += out + '</tr>';
+        });
+      });
+    } else {
+      bodyRows.forEach(function (row, r) {
+        var label = normCell(row[1]);
+        var hl = r >= 2 && GRID_HIGHLIGHT_LABELS.indexOf(label) >= 0;
+        var trClass = r < 2 ? "g-head" : (hl ? "g-hl" : (r % 2 === 0 ? "" : "g-alt"));
+        html += rowHtml(row, r, trClass);
+      });
+    }
+    html += '</tbody></table></div>';
+    return html;
+  }
+
+  function focusedMachineBannerHtml(mv) {
+    if (!mv.estimated) {
+      return '<div class="focus-banner recorded"><p class="focus-k">' + bi("detail.focusRecorded", { m: mv.machine }) + '</p>' +
+        '<p class="focus-v"><span class="u">' + bi("detail.focusValue") + '</span> ' + esc(mv.value) + '</p>' +
+        (mv.basis !== biText("basis.recorded") ? '<p class="focus-b">' + esc(mv.basis) + '</p>' : '') + '</div>';
+    }
+    if (mv.value === null) {
+      return '<div class="focus-banner none"><p class="focus-k">' + bi("detail.focusNone", { m: mv.machine }) + '</p>' +
+        '<p class="focus-v" style="font-family:inherit;font-size:22px">' + bi("detail.focusNoEst") + '</p>' +
+        '<p class="focus-b">' + esc(mv.basis) + '</p></div>';
+    }
+    return '<div class="focus-banner estimate"><p class="focus-k">' + bi("detail.focusNone", { m: mv.machine }) + ' <span class="focus-est-tag">' + esc(biText("detail.focusEstTag")) + '</span></p>' +
+      '<p class="focus-v"><span class="u">' + bi("detail.focusEstValue") + '</span> ' + esc(mv.value) + '</p>' +
+      '<p class="focus-note">' + bi("detail.focusNote") + '</p>' +
+      '<p class="focus-b">' + esc(mv.basis) + '</p></div>';
+  }
+
+  function machineTableHtml(table, highlightMachine) {
+    return '<details class="fold"><summary><span>' + bi("detail.machinesSummary") + '</span><span class="chev" aria-hidden="true">▾</span></summary>' +
+      '<p class="fold-sub"><span class="rec">' + bi("detail.legendRecorded") + '</span><span class="sep"> · </span><span class="est">' + bi("detail.legendEstimate") + '</span></p>' +
+      '<div class="machine-cells">' + table.map(function (t) {
+        var cls = !t.estimated ? "recorded" : (t.value !== null ? "estimate" : "none");
+        var val = t.value === null ? "—" : (t.estimated ? "≈" + t.value : String(t.value));
+        return '<div class="mcell ' + cls + (t.machine === highlightMachine ? " ring" : "") + '" title="' + attr(t.basis) + '"><p class="mno">' + t.machine + '호기</p><p class="mval">' + esc(val) + '</p></div>';
+      }).join("") + '</div></details>';
+  }
+
+  var DOC_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H6a1.5 1.5 0 0 0-1.5 1.5v16A1.5 1.5 0 0 0 6 21.5h12a1.5 1.5 0 0 0 1.5-1.5V8Z"/><path d="M14 2.5V7a1 1 0 0 0 1 1h4.5"/><path d="M8 12.5h8"/><path d="M8 16h8"/></svg>';
+
+  function renderDetail() {
+    var app = $("#app");
+    var d = state.detail;
+    var full = getItemFull(d.id);
+    if (!full) {
+      app.innerHTML = '<main class="page"><button type="button" class="btn-back" data-action="home">← ' + bi("detail.backNew") + '</button><div class="message-card" style="margin-top:12px">' + bi("detail.notFound") + '</div></main>';
+      return;
+    }
+    var item = full.item;
+    var highlightMachine = d.machine;
+    var headerExtras = extractHeaderItems(full.grid).filter(function (h) {
+      if (h.label && !h.value) return false;
+      var label = h.label.replace(/[\s:]+/g, "");
+      if (["품번", "품명", "고무", "C/V", "차종", "거래처"].indexOf(label) >= 0) return false;
+      var norm = function (s) { return clean(s).replace(/\s+/g, "").toLowerCase(); };
+      var shown = new Set([item.code, item.name, item.rubber, item.cv, item.car, item.client].map(norm).filter(Boolean));
+      return !shown.has(norm(h.value));
+    });
+
+    var badge;
+    if (item.isUserAdded) badge = bi("home.userAdded");
+    else if (full.mergedSource && full.machineRange.length > 1) badge = bi("detail.mergedBadge", { min: Math.min.apply(null, full.machineRange), max: Math.max.apply(null, full.machineRange) });
+    else badge = esc(shortSource(item.source));
+
+    var html = '<main class="page">' +
+      '<div class="detail-top"><button type="button" class="btn-back" data-action="back-detail">← ' + bi(d.fromChoices ? "detail.backMold" : "detail.backNew") + '</button>' +
+      '<div class="detail-top-actions">' + langPillHtml(true) + '<button type="button" class="btn btn-ghost" data-action="edit-item">✎ ' + bi("detail.edit") + '</button></div></div>' +
+      (d.note ? '<p class="other-file-note">' + esc(d.note) + '</p>' : '') +
+      '<section class="detail-card"><div class="detail-hero">' +
+        '<div class="detail-head-row"><div class="detail-head-main"><div class="badge-row">' +
+          (d.mold != null ? '<span class="mold-badge"><span class="lbl">' + bi("detail.moldNo") + '</span><span class="num">' + esc(d.mold) + '</span></span>' : '') +
+          (badge ? '<span class="pill pill-white">' + badge + '</span>' : '') +
+          (highlightMachine > 0 ? '<span class="pill pill-white pill-mono">' + esc(biText("detail.searchTag", { code: item.code, m: highlightMachine })) + '</span>' : '') +
+        '</div>' +
+        '<p class="detail-code">' + esc(item.code) + '</p>' +
+        (clean(item.name) ? '<p class="detail-name">' + esc(clean(item.name)) + '</p>' : '') +
+        '</div><div class="std-open-wrap">' +
+        '<p class="std-open-label">' + bi("detail.stdOpen") + '</p>' +
+        '<button type="button" class="std-open-btn" data-action="open-standard" aria-label="' + attr(biText("detail.stdOpenAria")) + '" title="' + attr(K("detail.stdOpen")) + '">' + DOC_ICON_SVG + '</button></div></div>' +
+        '<div class="big-boxes">' +
+          [{ k: "detail.rubber", v: clean(item.rubber) || "—", mono: true }, { k: "detail.cv", v: clean(item.cv) || "—", mono: true }, { k: "detail.car", v: clean(item.car) || "—", mono: false }, { k: "detail.client", v: clean(item.client) || "—", mono: false }].map(function (f) {
+            return '<div class="big-box"><p class="k">' + bi(f.k) + '</p><p class="v' + (f.mono ? " mono" : "") + '">' + esc(f.v) + '</p></div>';
+          }).join("") +
+        '</div>' +
+        (headerExtras.length ? '<div class="header-extras"><p class="header-extras-title">' + bi("detail.extrasTitle") + '</p><div class="chip-list">' + headerExtras.map(function (h) {
+          return '<span class="info-chip">' + (h.label ? '<span class="cl">' + esc(h.label) + '</span> <span class="cv">' + esc(h.value) + '</span>' : '<span class="cv">' + esc(h.value) + '</span>') + '</span>';
+        }).join("") + '</div></div>' : '') +
+      '</div>' +
+      '<div class="detail-body">' +
+        (highlightMachine > 0 ? (function () {
+          var mv = full.machineTable.filter(function (t) { return t.machine === highlightMachine; })[0];
+          return mv ? focusedMachineBannerHtml(mv) : '';
+        })() : '') +
+        (item.images.length ? '<div class="detail-photos' + (item.images.length > 1 ? " two" : "") + '">' + item.images.map(function (file, i) {
+          return '<button type="button" class="photo-btn" data-zoom-src="' + attr(itemImageUrl(file)) + '" data-zoom-code="' + attr(item.code) + '" aria-label="' + attr(biText("detail.photoAria", { code: item.code, i: i + 1 })) + '"><img src="' + attr(itemImageUrl(file)) + '" alt="' + attr(biText("detail.photoAria", { code: item.code, i: i + 1 })) + '" loading="lazy"></button>';
+        }).join("") + '</div><p class="xs muted" style="margin:6px 0 0">' + bi("detail.photoCaption") + '</p>'
+          : '<p class="no-photo">' + bi(item.isUserAdded ? "detail.noPhotoNew" : "detail.noPhotoSheet") + '</p>') +
+        ((item.note || item.extraFields.length) ? '<div class="note-box"><h3>' + bi("detail.noteTitle") + '</h3>' +
+          (item.note ? '<p class="note-text">' + esc(item.note) + '</p>' : '') +
+          (item.extraFields.length ? '<dl class="extra-dl">' + item.extraFields.map(function (f) { return '<div><dt>' + esc(f.label || "—") + '</dt><dd>' + esc(f.value || "—") + '</dd></div>'; }).join("") + '</dl>' : '') + '</div>' : '') +
+        /* #10400 — never render .xls/.xlsx source-file / sheet-name captions in the UI; the
+           original source stays untouched inside data/seed.js for traceability only. */
+        '<p class="source-foot">' + (item.isUserAdded ? bi("detail.userAddedItem") + ' · ' : '') +
+          bi("detail.machineRangeLabel") + ': <span class="mono sv">' + (full.machineRange && full.machineRange.length ? Math.min.apply(null, full.machineRange) + '–' + Math.max.apply(null, full.machineRange) + '호기' : esc(biText("detail.emptyRange"))) + '</span>' +
+          (item.updatedAt ? ' · ' + esc(biText("detail.lastEdit")) + ': ' + esc(formatDate(item.updatedAt)) : '') + '</p>' +
+      '</div></section>' +
+      machineTableHtml(full.machineTable, highlightMachine) +
+      /* 2026-12-25 #9628 — auto read-only 인젝션 압,속 card (same as before)
+         when this item + machine has saved values and the toolbar panel is not
+         open; when the 압력·속도 panel is open the in-fold panel shows it. */
+      '<div id="injps-auto-slot">' + ((!d.psOpen && injPsHasSaved(item.id, highlightMachine)) ? injPsDetailHtml(item.id, highlightMachine) : "") + '</div>' +
+      '<div id="gasps-auto-slot">' + ((!d.psOpen && gasPsHasSaved(item.id, highlightMachine)) ? gasPsDetailHtml(item.id, highlightMachine) : "") + '</div>' +
+      ((item.isUserAdded && item.grid.length === 0) ? '' :
+        '<details class="fold" id="grid-fold"' + (d.psOpen ? ' open' : '') + '><summary><span>' + bi("detail.fullTable") + '</span><span class="chev" aria-hidden="true">▾</span></summary>' +
+        '<div class="fold-body" id="grid-table-slot">' + renderGridTable(full.grid, d.query, highlightMachine, d.showAllCols) + '</div></details>') +
+      '</main>';
+
+    app.innerHTML = html;
+
+    $$(".photo-btn", app).forEach(function (btn) {
+      btn.addEventListener("click", function () { openPhotoZoom(btn.getAttribute("data-zoom-src"), btn.getAttribute("data-zoom-code")); });
+    });
+  }
+
+  /* 2026-12-25 #9628 — refresh the Detail Excel toolbar/panel + auto card in
+     place after tapping 압력·속도 (the grid-fold stays open and no full
+     re-render is needed), so the 8-row 인젝션 압,속 panel appears right under
+     the toolbar for the currently selected item + machine. */
+  function syncInjPsDetailUi() {
+    var d = state.detail;
+    var full = getItemFull(d.id);
+    if (!full) return;
+    var slot = $("#grid-table-slot");
+    if (slot) slot.innerHTML = renderGridTable(full.grid, d.query, d.machine, d.showAllCols);
+    var auto = $("#injps-auto-slot");
+    if (auto) auto.innerHTML = (!d.psOpen && injPsHasSaved(d.id, d.machine)) ? injPsDetailHtml(d.id, d.machine) : "";
+    var gAuto = $("#gasps-auto-slot");
+    if (gAuto) gAuto.innerHTML = (!d.psOpen && gasPsHasSaved(d.id, d.machine)) ? gasPsDetailHtml(d.id, d.machine) : "";
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     STANDARD PRINT PAGE (성형작업표준서 / 성형조건표)
+     ═══════════════════════════════════════════════════════════════ */
+  var STD_TEMPLATE = {
+    distribution: "배포본",
+    heatMethod: "자주검사C/S기록",
+    moldTempMethod: "공정순회일지기록",
+    chamberMethod: "자주검사C/S기록",
+    sprueMethod: "자주검사C/S기록",
+    cureMethod: "자주검사C/S기록",
+    injectionPressureMethod: "자주검사C/S기록",
+    meterMethod: "설정치확인",
+    chargeMethod: "디지털시계",
+    injectionTimeMethod: "계기판",
+    insp1Item: "마모리,양부족",
+    insp1Spec: "없을것",
+    insp1Method: "육안",
+    insp1Cycle: "전수/초중종",
+    insp1Action: "자주검사C/S기록",
+    insp2Item: "사상불량,기포",
+    insp2Spec: "없을것",
+    insp2Method: "육안",
+    insp2Cycle: "전수/초중종",
+    insp2Action: "자주검사C/S기록",
+    abnormal: "발견즉시\n↓\n관리자통보\n↓\n생산책임자통보\n↓\n이상조치확인"
+  };
+  var BARE_NUM = /^\d+(\.\d+)?$/;
+  /* Steering 2026-12-24 #9034: a bare measurement WITHOUT any tolerance —
+     a number alone ("175") or with its unit ("175℃", "360초"). Returns the
+     numeric core; "" when the value is empty, already carries a tolerance
+     (±) or is not a single measurement (ranges such as
+     "165~175 / 155~165℃", text, etc.). */
+  var TOL_UNIT_NUM = /^(\d+(?:\.\d+)?)\s*(?:℃|°C|도|초)?$/;
+  function tolNum(v) {
+    var s = String(v == null ? "" : v).trim();
+    if (!s || s.indexOf("±") >= 0) return "";
+    var m = TOL_UNIT_NUM.exec(s);
+    return m ? m[1] : "";
+  }
+  /* An explicit tolerance / range already written by a workbook
+     (e.g. "170 ± 5℃", "165~175 / 155~165℃"). Kept untouched. */
+  function hasExplicitTolerance(v) {
+    var s = String(v == null ? "" : v).trim();
+    return s.indexOf("±") >= 0 || /[~∼\/]/.test(s);
+  }
+  function fmtTemp(v) { var n = tolNum(v); return n ? n + " ± 5 ℃" : v; }
+  function fmtCure(v) { var n = tolNum(v); return n ? n + " ± 20 초" : v; }
+  function fmtPressure(v) { return BARE_NUM.test(String(v).trim()) ? String(v).trim() + " kgf/cm² 이상" : v; }
+  function fmtInjTime(v) { return BARE_NUM.test(String(v).trim()) ? String(v).trim() + " 초 ± 20%" : v; }
+  function fmtSeconds(v) { return BARE_NUM.test(String(v).trim()) ? String(v).trim() + " 초" : v; }
+  /* Clean raw Excel floats such as 654.545455 for display (→ 655, or one
+     decimal below 10). Non-numeric text like "450초" or "10 ± 2" is kept. */
+  function fmtCleanNum(v) {
+    var s = String(v == null ? "" : v).trim();
+    if (!/^-?\d+(?:\.\d+)?$/.test(s)) return s;
+    var dot = s.indexOf(".");
+    if (dot < 0) return s;
+    if (s.length - dot - 1 <= 2) return s;
+    var n = Number(s);
+    if (!isFinite(n)) return s;
+    return String(Math.abs(n) >= 10 ? Math.round(n) : Math.round(n * 10) / 10);
+  }
+
+  function methodHtml(value) {
+    var text = String(value == null ? "" : value).replace("설치치확인", "설정치확인").trim();
+    if (!text) return "";
+    var sub = "";
+    if (/기록/.test(text)) sub = L("sl.writeDiarySub");
+    else if (/설정치확인/.test(text)) sub = L("sl.checkStdSub");
+    return '<span class="s-fw-600">' + esc(text) + '</span>' + (sub && sub !== text ? '<span class="std-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : '');
+  }
+
+  function lblHtml(key) {
+    var ko = K(key), sub = L(key);
+    return '<span class="s-fw-800">' + esc(ko) + '</span>' + (sub && sub !== ko ? '<span class="std-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : '');
+  }
+  function subSpan(key) {
+    var sub = uiLang === "ko" ? "" : L(key);
+    return sub ? '<span class="std-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : '';
+  }
+  function lblBig(key) {
+    var ko = K(key), sub = L(key);
+    return '<div class="s-fs-31 s-fw-800 s-lh-tight s-track-22">' + esc(ko) + '</div>' +
+      (sub && sub !== ko ? '<div class="s-fs-1 s-fw-700 s-lh-tight" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</div>' : '');
+  }
+  /* Vertical Korean label built from stacked characters. This avoids
+     writing-mode line breaks on labels that contain a space (e.g.
+     "성형 조건" used to split into two columns and read backwards) and
+     keeps every column centred without clipping. */
+  function vStack(text, cls) {
+    var chars = String(text == null ? "" : text).replace(/\s+/g, "").split("");
+    return '<span class="v-stack ' + (cls || "") + '">' + chars.map(function (ch) {
+      return '<span class="v-ch">' + esc(ch) + '</span>';
+    }).join("") + '</span>';
+  }
+  function vSub(key) {
+    var sub = L(key);
+    if (!sub) return "";
+    return '<span class="std-vsub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub.replace(/\s+/g, " ").trim()) + '</span>';
+  }
+  function safetyMarkHtml() {
+    var sub = L("sl.safety");
+    return '<div class="s-safety"><svg viewBox="0 0 64 48" aria-hidden="true"><path d="M14 36a18 18 0 0 1 36 0Z" fill="#f5f5f5" stroke="#333" stroke-width="2"/><rect x="28" y="10" width="8" height="14" fill="#1a9e4b"/><rect x="24" y="15" width="16" height="5" fill="#1a9e4b"/><rect x="6" y="36" width="52" height="5" rx="2" fill="#e8e8e8" stroke="#333" stroke-width="2"/></svg><div class="s-safety-title">' + esc(K("sl.safety")) + '</div>' +
+      (sub && sub !== K("sl.safety") ? '<div class="std-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</div>' : '') + '</div>';
+  }
+
+  var SHEET_LOGO_SVG = '<svg viewBox="0 0 120 64" class="s-logo s-block s-mx-auto" aria-hidden="true"><g stroke="#111" stroke-linecap="round"><path d="M6 22h30M2 32h30M6 42h26" fill="none" stroke-width="4"/><text x="40" y="50" font-family="Arial, sans-serif" font-size="44" font-weight="800" font-style="italic" fill="#111" stroke="none">ST</text></g></svg>';
+
+  var SAFETY_MARK_HTML = ""; /* rendered by safetyMarkHtml() per selected language */
+
+  function buildStandardSheet(item, fields, moldPhotoUrl, productPhotoUrl) {
+    var hasOwn = function (key) { return Object.prototype.hasOwnProperty.call(fields, key); };
+    var v = function (key, fallback) {
+      if (hasOwn(key)) return fields[key] == null ? "" : fields[key];
+      return Object.prototype.hasOwnProperty.call(STD_TEMPLATE, key) ? STD_TEMPLATE[key] : (fallback == null ? "" : fallback);
+    };
+    var val = function (key, fallback) {
+      var s = v(key, fallback);
+      return s == null ? "" : String(s);
+    };
+    var processName = val("processName", "성형");
+    /* 2026-12-25 #9661 (IMG_8150): Page 1 subtitles come ONLY from the
+       language the user selected (i18n packs) — the old hardcoded Indonesian
+       lines leaked into every non-Korean language. ko → pure Korean only;
+       id → Indonesian; bn/en/… → that language's own wording (no subtitle
+       when the pack has nothing different from the Korean label). */
+    var p1SubText = function (key) {
+      var sub = L(key);
+      if (!sub || sub === K(key)) return "";
+      return sub;
+    };
+    var p1Sub = function (key) {
+      var sub = p1SubText(key);
+      return sub ? '<span class="p1-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : "";
+    };
+    var processSub = processName === "성형" ? p1SubText("sl.process") : "";
+    var lbl = function (ko, key, cls) {
+      return '<span class="p1-lbl' + (cls ? " " + cls : "") + '">' + esc(ko) + '</span>' + (key ? p1Sub(key) : '');
+    };
+    var methodHtmlP1 = function (raw) {
+      var text = String(raw == null ? "" : raw).replace("설치치확인", "설정치확인").trim();
+      if (!text) return "";
+      var mkey = /기록/.test(text) ? "sl.writeDiarySub" : (/설정치확인/.test(text) ? "sl.checkStdSub" : "");
+      return '<span class="p1-method-main">' + esc(text) + '</span>' + (mkey ? p1Sub(mkey) : '');
+    };
+    var vstack = function (text, cls) {
+      var chars = String(text == null ? "" : text).replace(/\s+/g, "").split("");
+      return '<span class="p1-vstack' + (cls ? " " + cls : "") + '">' + chars.map(function (ch) {
+        return '<span>' + esc(ch) + '</span>';
+      }).join("") + '</span>';
+    };
+    var photoCell = function (label, url, isMold) {
+      /* Photo boxes: only the real matching photo goes in its own box.
+         No mold photo → clean white box (never reuse the product photo). */
+      var content = url
+        ? '<img class="p1-photo-img" src="' + attr(url) + '" alt="' + attr(label.replace(/\s+/g, "")) + '">'
+        : '';
+      return '<div class="p1-photo' + (isMold ? ' p1-photo-mold' : ' p1-photo-product') + '">' +
+        '<div class="p1-photo-label">' + vstack(label) + '</div>' +
+        '<div class="p1-photo-area">' + content + '</div></div>';
+    };
+    var h = '<div class="std-sheet p1-sheet"><div class="p1-frame">';
+
+    /* ── Header: ST logo · 성형조건표 · 결재 / 배포본 ── */
+    h += '<div class="p1-head">' +
+      '<div class="p1-logo"><img src="' + attr(window.__ST_LOGO_DATA__ || "") + '" alt="ST"></div>' +
+      '<div class="p1-title"><div class="p1-title-ko">성형조건표</div>' + (p1SubText("sl.title") ? '<div class="p1-title-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.title")) + '</div>' : '') + '</div>' +
+      '<div class="p1-approval">' +
+        '<div class="p1-appr-side"><span>결</span><span>재</span></div>' +
+        '<div class="p1-appr-main">' +
+          '<div class="p1-appr-head"><div>작 성</div><div>검 토</div><div>승 인</div></div>' +
+          '<div class="p1-appr-body"><div class="p1-dist-box">배 포 본</div></div>' +
+        '</div>' +
+      '</div></div>';
+
+    /* ── Metadata block ── */
+    h += '<table class="p1-meta"><colgroup>' +
+      '<col style="width:6.47%"><col style="width:16.8%"><col style="width:6.46%"><col style="width:17.45%">' +
+      '<col style="width:8.17%"><col style="width:13.07%"><col style="width:17.67%"><col style="width:13.91%"></colgroup><tbody>' +
+      '<tr class="p1-meta-r1">' +
+        '<td>' + lbl("차 종") + '</td><td class="p1-val">' + esc(val("car", clean(item.car))) + '</td>' +
+        '<td>' + lbl("공정번호") + '</td><td class="p1-meta-proc-head">' + lbl("공 정 명", "sl.processName") + '</td>' +
+        '<td colspan="4" class="p1-val"></td></tr>' +
+      '<tr class="p1-meta-r2">' +
+        '<td>' + lbl("품명", "sl.name") + '</td><td class="p1-val">' + esc(val("name", clean(item.name))) + '</td>' +
+        '<td rowspan="3" class="p1-val p1-procno">' + esc(val("processNo")) + '</td>' +
+        '<td rowspan="3" class="p1-big-proc"><div class="p1-big-proc-ko">' + esc(processName) + '</div>' + (processSub ? '<div class="p1-big-proc-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(processSub) + '</div>' : '') + '</td>' +
+        '<td>' + lbl("재질", "sl.material") + '</td>' +
+        '<td class="p1-val p1-material">' + esc(val("material", clean(item.rubber))) + '</td>' +
+        '<td>' + lbl("공정명", "sl.processName") + '</td><td class="p1-val">' + esc(processName) + '</td></tr>' +
+      '<tr class="p1-meta-r3">' +
+        '<td>' + lbl("품번", "sl.code") + '</td><td class="p1-val p1-code">' + esc(val("code", item.code)) + '</td>' +
+        '<td>' + lbl("사이클타임", "sl.cycleTime") + '</td><td class="p1-val">' + esc(fmtCleanNum(val("cycleTime"))) + '</td>' +
+        '<td>' + lbl("생산수량/Hr", "sl.prodPerHour") + '</td><td class="p1-val">' + esc(fmtCleanNum(val("prodPerHour"))) + '</td></tr>' +
+      '<tr class="p1-meta-r4">' +
+        '<td>' + lbl("설비명", "sl.equipment") + '</td><td class="p1-val">' + esc(val("equipment")) + '</td>' +
+        '<td>' + lbl("C/V", "sl.cv") + '</td><td class="p1-val">' + esc(val("cv", clean(item.cv))) + '</td>' +
+        '<td>' + lbl("년간수량") + '</td><td class="p1-val">' + esc(fmtCleanNum(val("yearlyQty"))) + '</td></tr>' +
+      '</tbody></table>';
+
+    /* ── Middle: revision + management + molding table (left) · mold/product photos (right) ── */
+    h += '<div class="p1-mid">' +
+      '<div class="p1-mid-left">' +
+        '<table class="p1-rev"><colgroup><col style="width:6.15%"><col style="width:8.36%"><col style="width:12.37%"><col style="width:47.7%"><col style="width:13.3%"><col style="width:12.12%"></colgroup><tbody>' +
+          '<tr class="p1-rev-head"><td rowspan="3" class="p1-rev-label"><span>개 정</span><span>관 리</span></td><td rowspan="3" class="p1-rev-blank"></td>' +
+            '<td>' + lbl("개 정 일") + '</td><td>' + lbl("개 정 사 유") + '</td><td>' + lbl("확 인") + '</td><td>' + lbl("비 고") + '</td></tr>' +
+          '<tr class="p1-rev-row"><td class="p1-val">' + esc(val("revisionDate")) + '</td><td class="p1-val">' + esc(val("revisionReason")) + '</td><td class="p1-val">' + esc(val("revisionConfirm")) + '</td><td class="p1-val">' + esc(val("revisionNote")) + '</td></tr>' +
+          '<tr class="p1-rev-row"><td class="p1-val">' + esc(val("revision")) + '</td><td class="p1-val"></td><td class="p1-val"></td><td class="p1-val"></td></tr>' +
+        '</tbody></table>' +
+        '<div class="p1-manage-banner"><span class="p1-manage-ko">관 리 항 목</span>' + (p1SubText("sl.manageItems") ? '<span class="p1-manage-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.manageItems")) + '</span>' : '') + '</div>' +
+        '<table class="p1-main"><colgroup><col style="width:6.2%"><col style="width:8.5%"><col style="width:9.2%"><col style="width:12.2%"><col style="width:15.2%"><col style="width:15.4%"><col style="width:7.7%"><col style="width:7.7%"><col style="width:17.4%"></colgroup><tbody>' +
+          '<tr class="p1-main-head"><td rowspan="12" class="p1-molding-strip">' + vstack("성형조건") + (p1SubText("sl.moldingCond") ? '<span class="p1-strip-latin" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.moldingCond")) + '</span>' : '') + '</td>' +
+            '<td colspan="2">' + lbl("항 목", "sl.item") + '</td><td>' + lbl("관 리 기 준", "sl.standard") + '</td><td>' + lbl("준 수 방 안", "sl.method") + '</td>' +
+            '<td>' + lbl("항 목", "sl.item") + '</td><td colspan="2">' + lbl("관 리 기 준", "sl.standard") + '</td><td>' + lbl("준 수 방 안", "sl.method") + '</td></tr>' +
+
+          '<tr class="p1-mr1"><td rowspan="2" class="p1-item-name">' + lbl("가황", null, "p1-lines") + '<span class="p1-sub">온도</span>' + p1Sub("sl.heatTemp") + '</td>' +
+            '<td class="p1-bg-yellow">' + lbl("상금형", "sl.upperMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("heatUpper"))) + '</td>' +
+            '<td rowspan="2">' + methodHtmlP1(val("heatMethod")) + '</td>' +
+            '<td rowspan="4" class="p1-item-name">' + lbl("사출계량치(참고치)", "sl.meterTotal") + '</td>' +
+            '<td colspan="2" class="p1-val">' + esc(val("meterTotal")) + '</td><td rowspan="4">' + methodHtmlP1(val("meterMethod")) + '</td></tr>' +
+          '<tr class="p1-mr2"><td class="p1-bg-cyan">' + lbl("하금형", "sl.lowerMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("heatLower"))) + '</td>' +
+            '<td colspan="2" class="p1-val">' + esc(val("meter1")) + '</td></tr>' +
+
+          '<tr class="p1-mr3"><td rowspan="2" class="p1-item-name">' + lbl("금형실", null, "p1-lines") + '<span class="p1-sub">측온도</span>' + p1Sub("sl.moldTemp") + '</td>' +
+            '<td class="p1-bg-yellow">' + lbl("상금형", "sl.upperMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("moldTempUpper"))) + '</td>' +
+            '<td rowspan="2">' + methodHtmlP1(val("moldTempMethod")) + '</td>' +
+            '<td colspan="2" class="p1-val">' + esc(val("meter2")) + '</td></tr>' +
+          '<tr class="p1-mr4"><td class="p1-bg-cyan">' + lbl("하금형", "sl.lowerMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("moldTempLower"))) + '</td>' +
+            '<td colspan="2" class="p1-val">' + esc(val("meter3")) + '</td></tr>' +
+
+          '<tr class="p1-mr5"><td colspan="2" class="p1-item-name">' + lbl("챔버온도") + '</td><td class="p1-val">' + esc(fmtTemp(val("chamberTemp"))) + '</td><td>' + methodHtmlP1(val("chamberMethod")) + '</td>' +
+            '<td>' + lbl("차지시간") + '</td><td colspan="2" class="p1-val">' + esc(fmtSeconds(val("chargeTime"))) + '</td><td>' + methodHtmlP1(val("chargeMethod")) + '</td></tr>' +
+
+          '<tr class="p1-mr6"><td colspan="2" class="p1-item-name">' + lbl("스크류온도") + '</td><td class="p1-val">' + esc(fmtTemp(val("sprueTemp"))) + '</td><td>' + methodHtmlP1(val("sprueMethod")) + '</td>' +
+            '<td>' + lbl("사출시간") + '</td><td colspan="2" class="p1-val">' + esc(fmtInjTime(val("injectionTime"))) + '</td><td>' + methodHtmlP1(val("injectionTimeMethod")) + '</td></tr>' +
+
+          '<tr class="p1-mr7"><td colspan="2" class="p1-item-name">' + lbl("가황시간", "sl.cureTime") + '</td><td class="p1-val">' + esc(fmtCure(val("cureTime"))) + '</td><td>' + methodHtmlP1(val("cureMethod")) + '</td>' +
+            '<td>' + lbl("사출 1차") + '</td><td class="p1-val">' + esc(val("inj1a")) + '</td><td class="p1-val">' + esc(val("inj1b")) + '</td><td rowspan="3" class="p1-val"></td></tr>' +
+
+          '<tr class="p1-mr8"><td colspan="2" class="p1-item-name">' + lbl("사출메인압력(kgf/㎠)", "sl.injPressure") + '</td><td class="p1-val">' + esc(fmtPressure(val("injectionPressure"))) + '</td><td>' + methodHtmlP1(val("injectionPressureMethod")) + '</td>' +
+            '<td>' + lbl("사출 2차") + '</td><td class="p1-val">' + esc(val("inj2a")) + '</td><td class="p1-val">' + esc(val("inj2b")) + '</td></tr>' +
+
+          '<tr class="p1-mr9"><td colspan="2" class="p1-item-name">' + lbl("금형개방시간", "sl.moldOpenTime") + '</td><td class="p1-val">' + esc(val("moldOpenTime")) + '</td><td>' + methodHtmlP1(val("moldOpenMethod")) + '</td>' +
+            '<td>' + lbl("사출 3차") + '</td><td class="p1-val">' + esc(val("inj3a")) + '</td><td class="p1-val">' + esc(val("inj3b")) + '</td></tr>' +
+
+          '<tr class="p1-mr10"><td colspan="4" class="p1-val"></td><td>' + lbl("사출중 가스빼기") + '</td><td colspan="2" class="p1-val">' + esc(val("gasVent")) + '</td><td class="p1-val"></td></tr>' +
+          '<tr class="p1-mr11"><td colspan="4" class="p1-val"></td><td>' + lbl("노즐") + '</td><td colspan="2" class="p1-val">' + esc((function () { var nz = val("nozzle"); return nz ? (/^[ΦφøØ]/.test(nz) ? nz : "Φ " + nz) : "Φ"; })()) + '</td><td class="p1-val"></td></tr>' +
+        '</tbody></table>' +
+      '</div>' +
+      '<div class="p1-photos">' + photoCell("금형사진", moldPhotoUrl, true) + photoCell("제품사진", productPhotoUrl, false) + '</div>' +
+    '</div>';
+
+    /* ── Bottom: 자주검사표준 · safety worker · 이상조치 · 중요항목/주의사항 ── */
+    h += '<div class="p1-bottom">' +
+      '<div class="p1-selfstrip">' + vstack("자주검사표준") + '</div>' +
+      '<table class="p1-insp"><colgroup><col style="width:10.6%"><col style="width:20%"><col style="width:16%"><col style="width:16%"><col style="width:16%"><col style="width:21.4%"></colgroup><tbody>' +
+        '<tr class="p1-insp-head"><td>NO</td><td>' + lbl("항 목") + '</td><td>' + lbl("조건 및 규격") + '</td><td>' + lbl("확인방법") + '</td><td>' + lbl("주 기") + '</td><td>' + lbl("준수 방안") + '</td></tr>' +
+        [1, 2, 3, 4].map(function (n) {
+          return '<tr class="p1-insp-row"><td class="p1-insp-no">' + n + '</td>' +
+            '<td class="p1-val">' + esc(val("insp" + n + "Item")) + '</td>' +
+            '<td class="p1-val">' + esc(val("insp" + n + "Spec")) + '</td>' +
+            '<td class="p1-val">' + esc(val("insp" + n + "Method")) + '</td>' +
+            '<td class="p1-val">' + esc(val("insp" + n + "Cycle")) + '</td>' +
+            '<td class="p1-val">' + esc(val("insp" + n + "Action")) + '</td></tr>';
+        }).join("") +
+      '</tbody></table>' +
+      '<div class="p1-safety">' +
+        '<div class="p1-tag p1-tag1"><span>해당없</span><i></i></div>' +
+        '<div class="p1-tag p1-tag2"><span>해당없</span><i></i></div>' +
+        '<div class="p1-tag p1-tag3"><span>해당없</span><i></i></div>' +
+        '<img class="p1-worker" src="' + (window.__SAFETY_WORKER_DATA__ || "").replace(/NaN/g, "&#78;aN") + '" alt="">' +
+        '<div class="p1-warning">작업공정에서 화상의 위험이 있음 필히 장갑을 작용하고 작업을 할것 특히 하절기에 반팔착용 작업을 할경우 화상의 위험이 높아</div>' +
+      '</div>' +
+      '<div class="p1-abnormal"><div class="p1-abnormal-head">이 상 조 치</div><div class="p1-abnormal-body">' + nl2br(val("abnormal")) + '</div></div>' +
+      '<div class="p1-important-strip"><span class="p1-imp-col">' + vstack("중요항목") + '</span><span class="p1-imp-slash">/</span><span class="p1-imp-col">' + vstack("주의사항") + '</span>' + (p1SubText("sl.important") ? '<span class="p1-imp-latin" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.important")) + '</span>' : '') + '</div>' +
+      '<div class="p1-important-note">' + nl2br(val("important")) + '</div>' +
+    '</div>';
+
+    if (uiLang !== "ko") {
+      h += '<span class="p1-sr-only">' + esc(L("sl.important")) + ' ' + esc(L("sl.safety")) + '</span>';
+    }
+    h += '</div></div>';
+    return h;
+  }
+
+  var PRINTER_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8V3.5A1.5 1.5 0 0 1 8.5 2h7A1.5 1.5 0 0 1 17 3.5V8"/><path d="M5 8h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-2"/><path d="M3 10a2 2 0 0 1 2-2"/><path d="M3 10v6a2 2 0 0 0 2 2h2"/><path d="M7 14h10v7a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1Z"/><path d="M9.5 17.5h5"/><circle cx="17.8" cy="11.5" r="0.6" fill="#ffffff" stroke="none"/></svg>';
+
+  /* Read-only display prefill for the 성형조건표/성형작업표준서. A value
+     saved in the Data Center always wins; only empty fields are filled,
+     and only from the item's own Excel grid (row labels are matched
+     exactly — nothing is invented). The saved std_patch is never written
+     from here. The chosen machine comes from the detail screen when one
+     was selected; otherwise the first machine with recorded grid data.
+     Fields that the workbook truly does not contain stay blank. */
+  function standardGridLabel(row) {
+    var cleanCell = function (v) { return String(v == null ? "" : v).replace(/\\n/g, " ").replace(/\s+/g, "").trim(); };
+    var l1 = cleanCell(row && row[1]);
+    if (l1) return l1;
+    var l0 = cleanCell(row && row[0]);
+    if (!l0) return "";
+    if (/^(사출위치|사이드위치|위치설정|기능설정|시간설정|온도설정|사이드설정|구분)$/.test(l0)) return "";
+    return l0;
+  }
+  function standardGridValid(v) {
+    var s = String(v == null ? "" : v).replace(/\\n/g, " ").trim();
+    if (!s || s === "." || s === "-") return "";
+    if (isDisplayMarker(s) || isConditionMarker(s)) return "";
+    return s;
+  }
+  function standardPrefillFields(item, savedFields, full, machine) {
+    var out = {};
+    if (savedFields) Object.keys(savedFields).forEach(function (k) { out[k] = savedFields[k] == null ? "" : savedFields[k]; });
+    var grid = (full && full.grid && full.grid.length) ? full.grid : (item && item.grid) || [];
+    var layout = gridLayout(grid);
+    if (!layout) return out;
+    var cond = extractConditionFromGrid(grid);
+    var dataMachines = Object.keys(cond.byMachine).map(Number).sort(function (a, b) { return a - b; });
+    var wanted = Number(machine) || 0;
+    var chosen = (wanted && cond.byMachine[String(wanted)]) ? wanted : (dataMachines[0] || wanted || 0);
+    var colForMachine = function (m) {
+      for (var i = 0; i < layout.machineCols.length; i++) if (layout.machineCols[i].machine === m) return layout.machineCols[i];
+      return null;
+    };
+    var rowByLabel = {};
+    for (var r = layout.headerIdx + 1; r < grid.length; r++) {
+      var lab = standardGridLabel(grid[r]);
+      if (lab && !rowByLabel[lab]) rowByLabel[lab] = grid[r];
+    }
+    var scanMachine = function (row, mc) {
+      if (!mc) return "";
+      var end = mc.col + 3;
+      for (var c = mc.col; c < end && c < row.length; c++) {
+        var val = standardGridValid(row[c]);
+        if (val) return val;
+      }
+      return "";
+    };
+    var gridValue = function (label) {
+      var row = rowByLabel[String(label).replace(/\s+/g, "")];
+      if (!row) return "";
+      if (layout.standardCol >= 0 && layout.standardCol < row.length) {
+        var sv = standardGridValid(row[layout.standardCol]);
+        if (sv && !(label === "고무주입량" && !BARE_NUM.test(sv))) return sv;
+      }
+      var mv = scanMachine(row, colForMachine(chosen));
+      if (mv && !(label === "고무주입량" && !BARE_NUM.test(mv))) return mv;
+      for (var i = 0; i < layout.machineCols.length; i++) {
+        var scan = scanMachine(row, layout.machineCols[i]);
+        if (scan && !(label === "고무주입량" && !BARE_NUM.test(scan))) return scan;
+      }
+      return "";
+    };
+    var derived = {};
+    /* Row-label aliases. Every real Excel grid (332 items) names the screw
+       temperature row "스크류" — the old single label "스프루" never matched,
+       so 스쿠류온도 came out blank on 54584-A3000 and every other sheet.
+       Each field tries its labels in order and takes the first one that
+       exists in the grid with a real value; a field whose row is absent or
+       blank in the grid stays blank (no value is invented). */
+    var map = {
+      heatUpper: ["상열판", "상열"],
+      heatLower: ["하열판", "하열"],
+      moldTempUpper: ["상금형", "금형상"],
+      moldTempLower: ["하금형", "금형하"],
+      chamberTemp: ["챔버", "챔버온도"],
+      sprueTemp: ["스크류", "스쿠류", "스프루", "스크류온도", "스쿠류온도"],
+      cureTime: ["성형시간", "가황시간"],
+      chargeTime: ["차지시간"],
+      injectionTime: ["사출시간"],
+      injectionPressure: ["사출메인압력", "메인압력", "사출압력", "압력"],
+      moldOpenTime: ["금형개방시간", "개방시간"],
+      meterTotal: ["고무주입량"],
+      gasVent: ["가스빼기시간"]
+    };
+    Object.keys(map).forEach(function (key) {
+      var labels = map[key];
+      for (var li = 0; li < labels.length; li++) {
+        var val = gridValue(labels[li]);
+        if (val) { derived[key] = val; break; }
+      }
+    });
+    /* 가스빼기시간 is recorded in seconds ("0.5"); write it the way the
+       saved standards write it ("0.5 초") for the 사출중 가스빼기 cell. */
+    if (derived.gasVent && BARE_NUM.test(String(derived.gasVent).trim())) derived.gasVent = fmtSeconds(derived.gasVent);
+    /* Nozzle diameter sits in the header block ("노즐파이: 6파이"). Only
+       the cell immediately after the label is read, and only when it looks
+       like a diameter — an empty cell must not pull in the next header
+       label (e.g. 차종). */
+    for (var hr = 0; hr < layout.headerIdx && !derived.nozzle; hr++) {
+      var hrow = grid[hr] || [];
+      for (var hc = 0; hc < hrow.length; hc++) {
+        if (String(hrow[hc] == null ? "" : hrow[hc]).replace(/\s+/g, "").indexOf("노즐") < 0) continue;
+        for (var nc = hc + 1; nc < Math.min(hrow.length, hc + 3); nc++) {
+          var nv = standardGridValid(hrow[nc]);
+          if (!nv) continue;
+          if (/^(?:[가-힣A-Za-z]+:)$/.test(nv) || /^(차종|품명|고무|C\/V)$/.test(nv)) break;
+          if (/파이|Φ|φ|ø|Ø|mm|\d/.test(nv)) { derived.nozzle = nv; break; }
+          break;
+        }
+        if (derived.nozzle) break;
+      }
+    }
+    /* Equipment name from the 거래처 row's chosen-machine column. The
+       counterpart workbook file (71~80 vs 81~90) holds that machine's
+       header row, so search the item first and then its counterparts
+       before falling back to another recorded machine. */
+    var findEquipment = function (m) {
+      if (!m) return "";
+      var cands = [item];
+      var cps = getCounterpartsCached(item);
+      for (var ci = 0; ci < cps.length; ci++) {
+        var cp = ITEM_BY_ID.get(cps[ci].id);
+        if (cp) cands.push(cp);
+      }
+      for (var k = 0; k < cands.length; k++) {
+        var g = (cands[k] && cands[k].grid) || [];
+        var lay = gridLayout(g);
+        if (!lay) continue;
+        var mc = null;
+        for (var mi = 0; mi < lay.machineCols.length; mi++) if (lay.machineCols[mi].machine === m) { mc = lay.machineCols[mi]; break; }
+        if (!mc) continue;
+        for (var rr = 0; rr < lay.headerIdx; rr++) {
+          var grow = g[rr] || [];
+          if (String(grow[0] == null ? "" : grow[0]).replace(/\s+/g, "").indexOf("거래처") < 0) continue;
+          var eqv = standardGridValid(grow[mc.col]);
+          if (eqv) return eqv;
+        }
+      }
+      return "";
+    };
+    /* Active machine → official 설비명 (71–90호기). A custom
+       std_patch.fields.equipment saved by the user always wins; the
+       auto-filled patch of a new custom item (auto: true) does not. */
+    var activeMachine = resolveActiveMachine(item, machine);
+    var stdPatch = lsGetJSON("std_patch:" + item.id);
+    var customEquip = !!(stdPatch && stdPatch.auto !== true && stdPatch.fields &&
+      Object.prototype.hasOwnProperty.call(stdPatch.fields, "equipment") &&
+      String(stdPatch.fields.equipment == null ? "" : stdPatch.fields.equipment).trim() !== "");
+    var useDynamicEquip = !!(activeMachine && !customEquip && isInjectionEquipContext(item, out));
+    var equip = useDynamicEquip ? "" : findEquipment(chosen);
+    if (!equip && !useDynamicEquip) {
+      for (var ei = 0; ei < dataMachines.length && !equip; ei++) {
+        var alt = findEquipment(dataMachines[ei]);
+        if (alt) { equip = alt; chosen = dataMachines[ei]; }
+      }
+    }
+    if (useDynamicEquip) {
+      out.equipment = machineEquipDisplay(activeMachine);
+    } else if (equip) {
+      if (chosen && String(equip).indexOf(String(chosen) + "호기") < 0) equip += " (" + chosen + "호기)";
+      derived.equipment = equip;
+    }
+    Object.keys(derived).forEach(function (key) {
+      var cur = out[key];
+      if (cur == null || String(cur).trim() === "") out[key] = derived[key];
+    });
+    return out;
+  }
+
+  function standardContext(id, machine) {
+    var full = getItemFull(id);
+    var item = full ? full.item : ITEM_BY_ID.get(Number(id));
+    if (!item) return null;
+    var std = getStandard(item.id);
+    var compact = (item.code + " " + item.sheet).toUpperCase().replace(/[^A-Z0-9]/g, "");
+    var is2520431 = compact.indexOf("2520431") >= 0;
+    var itemImage = item.images[0] ? itemImageUrl(item.images[0]) : "";
+    /* Whenever no 제품사진 was uploaded in the Data Center, use the
+       item's own bundled Excel photo for the 제품 사진 cell. */
+    var productPhotoUrl = std.productPhotoData || itemImage;
+    var moldPhotoUrl = std.moldPhotoData || "";
+    var fields = standardPrefillFields(item, std.fields, full, machine);
+    return { item: item, std: std, fields: fields, is2520431: is2520431, sheetHtml: buildStandardSheet(item, fields, moldPhotoUrl, productPhotoUrl) };
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     A4 ZOOM CONTROLS — full-screen overlay only (− · 100% · + ·
+     맞춤 · two-finger pinch · Ctrl+wheel · 인쇄 print). The inline
+     성형 작업표준서 preview stays a clean 100% A4 sheet: tapping it
+     (or 크게 보기) opens the overlay where zoom + print live.
+     ═══════════════════════════════════════════════════════════════ */
+  var A4_ZOOM_LEVELS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
+  var A4_ZOOM_MIN = 0.5;
+  var A4_ZOOM_MAX = 3;
+  function stdZoomClamp(v) {
+    var n = Number(v);
+    if (!isFinite(n) || n <= 0) n = 1;
+    return Math.max(A4_ZOOM_MIN, Math.min(A4_ZOOM_MAX, Math.round(n * 100) / 100));
+  }
+  function zoomLabelHtml(key) {
+    var ko = K(key), sub = L(key);
+    return '<span class="a4-zko">' + esc(ko) + '</span>' +
+      (sub && sub !== ko ? '<span class="a4-zsub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : '');
+  }
+  function stdZoomToolbarHtml(scope, id, machine) {
+    return '<div class="a4-toolbar ' + scope + ' no-print" role="group" aria-label="A4" data-a4-toolbar="' + scope + '">' +
+      '<button type="button" class="a4-zbtn" data-a4-zoom="out" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomOut")) + '" title="' + attr(biText("std.zoomOut")) + '"><span class="a4-zico" aria-hidden="true">−</span><span class="a4-zlab">' + zoomLabelHtml("std.zoomOut") + '</span></button>' +
+      '<button type="button" class="a4-zbtn a4-zbtn-pct" data-a4-zoom="reset" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomReset")) + '" title="' + attr(biText("std.zoomReset")) + '"><span class="a4-zpct" data-a4-pct="' + scope + '">100%</span><span class="a4-zlab">' + zoomLabelHtml("std.zoomReset") + '</span></button>' +
+      '<button type="button" class="a4-zbtn" data-a4-zoom="in" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomIn")) + '" title="' + attr(biText("std.zoomIn")) + '"><span class="a4-zico" aria-hidden="true">+</span><span class="a4-zlab">' + zoomLabelHtml("std.zoomIn") + '</span></button>' +
+      '<button type="button" class="a4-zbtn a4-zbtn-fit" data-a4-zoom="fit" data-a4-scope="' + scope + '" aria-label="' + attr(biText("std.zoomFit")) + '" title="' + attr(biText("std.zoomFit")) + '"><span class="a4-zico a4-zico-fit" aria-hidden="true">⤢</span><span class="a4-zlab">' + zoomLabelHtml("std.zoomFit") + '</span></button>' +
+      (scope === "overlay" && id != null ? '<span class="a4-ym-wrap" role="group" aria-label="' + attr(biText("cs.ymTitle")) + '">' + checkYMSelectHtml(id, "overlay", machine) + '</span>' : '') +
+    '</div>';
+  }
+  /* Canonical A4 landscape canvas: the sheet is ALWAYS laid out at a fixed
+     1122×794 px (exact 297:210) and only uniformly scaled with CSS
+     transform: scale(...) inside a stage box — so not a single row or cell
+     can ever stretch on any phone, tablet, portrait or landscape. */
+  var A4_CANVAS_W = 1122;
+  var A4_CANVAS_H = 794;
+  var A4_PAIR_GAP = 24; /* dark gap between Page 1 and Page 2 in the overlay */
+  function stdSheetWrapHtml(innerHtml, scope) {
+    return '<div class="a4-stage" id="a4-stage-' + scope + '">' +
+      '<div class="a4-sheet-fit std-container" id="a4-sheet-' + scope + '">' + innerHtml + '</div></div>';
+  }
+  function stdPreviewInnerHtml(ctx, st) {
+    return (st.showOriginal && ctx.is2520431)
+      ? '<img class="orig-img" src="' + attr(standardOriginalUrl()) + '" alt="' + attr(biText("std.origAlt")) + '">'
+      : ctx.sheetHtml;
+  }
+  /* Full-screen overlay = Page 1 (성형조건표) + Page 2 (월 공정 자주 검사
+     체크 시트) stacked on the SAME 1122×794 px canvases with a clean gap;
+     ONE transform: scale() zooms both pages together. */
+  function stdOverlayPairHtml(ctx, st, check) {
+    var inner = stdPreviewInnerHtml(ctx, st);
+    return '<div class="a4-stage" id="a4-stage-overlay">' +
+      '<div class="a4-sheet-fit a4-pair-fit std-container" id="a4-sheet-overlay" data-pages="2">' +
+        '<div class="a4-pair-page" id="a4-page1-overlay">' + inner + '</div>' +
+        '<div class="a4-pair-gap" aria-hidden="true"></div>' +
+        '<div class="a4-pair-page a4-pair-page2" id="a4-page2-overlay"><div class="chk-sheet" id="chk-sheet-overlay">' + checkSheetHtml(check, { machine: st.machine || 0 }) + '</div></div>' +
+      '</div></div>';
+  }
+  function applyStdZoom(scope) {
+    if (scope !== "overlay") scope = "inline";
+    var zoom = stdZoomClamp(state.stdZoom[scope] || 1);
+    state.stdZoom[scope] = zoom;
+    var scrollEl = $(scope === "overlay" ? "#a4-scroll-overlay" : "#print-sheet-slot");
+    var fitEl = $("#a4-sheet-" + scope);
+    var stageEl = $("#a4-stage-" + scope);
+    if (!scrollEl || !fitEl || !stageEl) return;
+    var vw = Number(scrollEl.clientWidth) || 0;
+    var vh = Number(scrollEl.clientHeight) || 0;
+    var fitS = 0;
+    if (scope === "overlay") {
+      /* 맞춤 / 100%: fit the whole 1122×794 A4 inside the free screen area. */
+      var byW = vw > 0 ? vw / A4_CANVAS_W : 0;
+      var byH = vh > 0 ? vh / A4_CANVAS_H : 0;
+      if (byW > 0 && byH > 0) fitS = Math.min(byW, byH);
+      else fitS = byW || byH || 1;
+    } else {
+      /* Inline preview is always a 100% width A4 fit. */
+      fitS = vw > 0 ? vw / A4_CANVAS_W : 1;
+    }
+    var s = fitS * zoom;
+    var pages = Number(fitEl.getAttribute && fitEl.getAttribute("data-pages")) || 1;
+    var canvasH = A4_CANVAS_H * pages + (pages > 1 ? A4_PAIR_GAP * (pages - 1) : 0);
+    fitEl.style.transform = "scale(" + s.toFixed(5) + ")";
+    stageEl.style.width = (A4_CANVAS_W * s).toFixed(2) + "px";
+    stageEl.style.height = (canvasH * s).toFixed(2) + "px";
+    if (scrollEl.classList && scrollEl.classList.toggle) scrollEl.classList.toggle("is-zoomed", zoom > 1.001);
+    $$('[data-a4-pct="' + scope + '"]').forEach(function (el) { el.textContent = Math.round(zoom * 100) + "%"; });
+  }
+  function setStdZoom(scope, value) {
+    if (scope !== "overlay") scope = "inline";
+    state.stdZoom[scope] = stdZoomClamp(value);
+    applyStdZoom(scope);
+  }
+  function stepStdZoom(scope, dir) {
+    if (scope !== "overlay") scope = "inline";
+    var cur = stdZoomClamp(state.stdZoom[scope] || 1);
+    if (dir === "in") {
+      for (var i = 0; i < A4_ZOOM_LEVELS.length; i++) {
+        if (A4_ZOOM_LEVELS[i] > cur + 0.001) return setStdZoom(scope, A4_ZOOM_LEVELS[i]);
+      }
+      return setStdZoom(scope, A4_ZOOM_MAX);
+    }
+    if (dir === "out") {
+      for (var j = A4_ZOOM_LEVELS.length - 1; j >= 0; j--) {
+        if (A4_ZOOM_LEVELS[j] < cur - 0.001) return setStdZoom(scope, A4_ZOOM_LEVELS[j]);
+      }
+      return setStdZoom(scope, A4_ZOOM_MIN);
+    }
+    return setStdZoom(scope, 1);
+  }
+  function handleA4ZoomAction(scope, action) {
+    if (action === "in" || action === "out") stepStdZoom(scope, action);
+    else stepStdZoom(scope, "reset");
+  }
+  function touchDistance(touches) {
+    var a = touches[0], b = touches[1];
+    var dx = (Number(a && a.clientX) || 0) - (Number(b && b.clientX) || 0);
+    var dy = (Number(a && a.clientY) || 0) - (Number(b && b.clientY) || 0);
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function bindA4Zoom(scope) {
+    if (scope !== "overlay") scope = "inline";
+    var scrollEl = $("#a4-scroll-" + scope);
+    if (!scrollEl || scrollEl._a4ZoomBound) return;
+    scrollEl._a4ZoomBound = true;
+    var pinch = null;
+    scrollEl.addEventListener("touchstart", function (e) {
+      if (e.touches && e.touches.length === 2) {
+        pinch = { dist: touchDistance(e.touches), scale: stdZoomClamp(state.stdZoom[scope] || 1) };
+      } else {
+        pinch = null;
+      }
+    }, { passive: false });
+    scrollEl.addEventListener("touchmove", function (e) {
+      if (e.touches && e.touches.length === 2 && pinch) {
+        if (e.preventDefault) e.preventDefault();
+        var d = touchDistance(e.touches);
+        if (pinch.dist > 0 && d > 0) setStdZoom(scope, pinch.scale * (d / pinch.dist));
+      }
+    }, { passive: false });
+    scrollEl.addEventListener("touchend", function (e) {
+      if (!e.touches || e.touches.length < 2) pinch = null;
+    }, { passive: false });
+    scrollEl.addEventListener("touchcancel", function () { pinch = null; }, { passive: false });
+    scrollEl.addEventListener("wheel", function (e) {
+      if (!e.ctrlKey) return;
+      if (e.preventDefault) e.preventDefault();
+      var factor = e.deltaY < 0 ? 1.1 : 0.9;
+      setStdZoom(scope, (state.stdZoom[scope] || 1) * factor);
+    }, { passive: false });
+  }
+  function bindStdZoomButtons() {
+    $$("[data-a4-zoom]").forEach(function (btn) {
+      if (btn._a4BtnBound) return;
+      btn._a4BtnBound = true;
+      btn.addEventListener("click", function (e) {
+        if (e.preventDefault) e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+        handleA4ZoomAction(btn.getAttribute("data-a4-scope") || "inline", btn.getAttribute("data-a4-zoom") || "reset");
+      });
+    });
+  }
+
+  /* Split printing (user #8979): 조건표 인쇄 (Page 1 only) and 체크시트 인쇄
+     (Page 2 only) print as separate 1-page A4 landscape sheets. A root class
+     hides the other page inside @media print; it is cleared on afterprint
+     (with a fallback timer for WebViews that never fire it). */
+  function printSplitSheet(which) {
+    var root = document.documentElement;
+    var cls = which === "p1" ? "print-only-p1" : "print-only-p2";
+    try { root.classList.remove("print-only-p1", "print-only-p2"); root.classList.add(cls); } catch (e) {}
+    var done = false;
+    var clear = function () {
+      if (done) return;
+      done = true;
+      try { root.classList.remove("print-only-p1", "print-only-p2"); } catch (e) {}
+      try { window.removeEventListener("afterprint", clear); } catch (e) {}
+    };
+    try { window.addEventListener("afterprint", clear); } catch (e) {}
+    try { window.print(); } catch (e) {}
+    setTimeout(clear, 2000);
+  }
+  function printSplitBtnHtml(btnClass, which) {
+    var key = which === "p1" ? "std.printP1" : "std.printP2";
+    return '<button type="button" class="' + btnClass + '" data-action="std-print-' + which + '" aria-label="' + attr(biText(key)) + '" title="' + attr(K(key)) + '"><span class="printer-tile">' + PRINTER_ICON_SVG + '</span><span class="txt">' + bi(key) + '</span></button>';
+  }
+
+  function renderStandard() {
+    var app = $("#app");
+    var st = state.standard;
+    var ctx = standardContext(st.id, st.machine || 0);
+    if (!ctx) {
+      app.innerHTML = '<main class="page"><button type="button" class="btn-back" data-action="home">← ' + bi("detail.backNew") + '</button><div class="message-card" style="margin-top:12px">' + bi("detail.notFound") + '</div></main>';
+      return;
+    }
+    var preview = stdSheetWrapHtml(stdPreviewInnerHtml(ctx, st), "inline");
+    var check = getCheckSheet(st.id, st.machine || 0);
+    /* #10400 — check-sheet source-file caption removed from the page-2 header
+       (no .xls/.xlsx file or sheet names are shown anywhere in the UI). */
+    /* Page 2: the item's verbatim 체크시트 grid, directly beneath the
+       성형 작업표준서 page (when one exists). Tapping it opens the zoomable
+       full-screen check sheet preview (zoom + Print). */
+    var page2Html = check ? (
+      '<section class="std-page2" id="std-page2" aria-label="' + attr(biText("cs.title") + ' ' + ctx.item.code + ' 2 / 2') + '">' +
+        '<div class="std-page2-head no-print">' +
+          '<div class="std-page2-head-top">' +
+            '<span class="std-page2-title">' + bi("cs.title") + '</span>' +
+            '<span class="std-page2-ym" role="group" aria-label="' + attr(biText("cs.ymTitle")) + '">' + checkYMSelectHtml(st.id, "inline", st.machine || 0) + '</span>' +
+            '<span class="std-page2-count">2 / 2</span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="print-sheet chk-print std-page2-sheet" id="print-sheet-2" role="button" tabindex="0" aria-label="' + attr(biText("cs.title") + ' ' + ctx.item.code + ' — ' + biText("std.zoomAria")) + '">' +
+          '<div class="chk-scroll" id="chk-scroll-inline">' +
+            '<div class="chk-stage" id="chk-stage-inline"><div class="chk-sheet" id="chk-sheet-inline">' + checkSheetHtml(check, { machine: st.machine || 0 }) + '</div></div>' +
+          '</div>' +
+        '</div>' +
+      '</section>'
+    ) : "";
+
+    app.innerHTML = '<main class="page">' +
+      '<div class="std-page-top"><button type="button" class="btn-back" data-action="std-back">← ' + bi(st.fromEditor ? "ed.back" : (st.fromNew ? "dc.back" : "std.backDetail")) + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+      '<section class="std-card' + (check ? ' has-check-page' : '') + '">' +
+        '<div class="std-head"><div class="std-icon-tile">' + DOC_ICON_SVG + '</div><div class="std-head-main"><h2>' + bi("std.title") + '</h2>' +
+          '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
+        '<div class="std-actions no-print"><span class="hint">' + bi("std.printHint") + '</span>' +
+          (ctx.is2520431 ? '<button type="button" class="btn btn-ghost" id="std-orig-btn" data-action="std-toggle-original" aria-label="' + attr(biText(st.showOriginal ? "std.showFormAria" : "std.originalPhotoAria")) + '">' + esc(biText(st.showOriginal ? "std.showForm" : "std.originalPhoto")) + '</button>' : '') +
+          '<button type="button" class="btn btn-ghost" data-action="std-zoom" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
+          printSplitBtnHtml("std-print-btn std-print-btn-p1", "p1") +
+          (check ? printSplitBtnHtml("std-print-btn std-print-btn-p2", "p2") : '') +
+        '</div>' +
+        '<div class="print-sheet" id="print-sheet" role="button" tabindex="0" aria-label="' + attr(biText("std.previewAria")) + '"><div id="print-sheet-slot" class="a4-scroll">' + preview + '</div></div>' +
+        page2Html +
+        '<p class="std-note no-print">' + bi("std.note") + '</p>' +
+      '</section></main>';
+
+    var sheetEl = $("#print-sheet");
+    sheetEl.addEventListener("click", function () { openStdZoom(); });
+    sheetEl.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openStdZoom(); } });
+    var sheet2El = $("#print-sheet-2");
+    if (check && sheet2El && sheet2El.addEventListener) {
+      sheet2El.addEventListener("click", function () { openCheckSheet(st.id, "standard"); });
+      sheet2El.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openCheckSheet(st.id, "standard"); } });
+    }
+    /* Inline preview is a fixed 100% A4 fit (no zoom toolbar, no inline
+       pinch) — zoom + print live in the full-screen overlay. */
+    state.stdZoom.inline = 1;
+    applyStdZoom("inline");
+    fitCheckSheets();
+    bindCheckYMSelects(app);
+  }
+
+  function openStdZoom() {
+    var st = state.standard;
+    var ctx = standardContext(st.id, st.machine || 0);
+    if (!ctx) return;
+    var inner = stdPreviewInnerHtml(ctx, st);
+    var check = getCheckSheet(st.id, st.machine || 0);
+    var z = $("#zoom-root");
+    state.stdZoom.overlay = 1;
+    z.innerHTML = '<div class="zoom-backdrop no-print" id="std-zoom">' +
+      '<div class="zoom-top"><span class="mono bold zoom-code">' + esc(ctx.item.code) + '</span>' +
+        '<div class="zoom-top-actions">' +
+          printSplitBtnHtml("zoom-print-btn no-print zoom-print-btn-p1", "p1") +
+          (check ? printSplitBtnHtml("zoom-print-btn no-print zoom-print-btn-p2", "p2") : '') +
+          '<button type="button" class="zoom-close" data-action="close-zoom" aria-label="' + attr(biText("detail.zoomCloseAria")) + '">✕ ' + esc(biText("detail.zoomClose")) + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="zoom-body a4-body">' + stdZoomToolbarHtml("overlay", st.id, st.machine || 0) +
+        '<div class="a4-scroll" id="a4-scroll-overlay">' + (check ? stdOverlayPairHtml(ctx, st, check) : stdSheetWrapHtml(inner, "overlay")) + '</div>' +
+      '</div></div>';
+    var bd = $("#std-zoom");
+    if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "std-zoom") closeZoom(); });
+    bindStdZoomButtons();
+    bindA4Zoom("overlay");
+    bindCheckYMSelects(z);
+    applyStdZoom("overlay");
+    /* WebViews sometimes report 0×0 on the first synchronous layout pass:
+       re-measure on the next frame so 맞춤 always fits the real screen. */
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(function () { applyStdZoom("overlay"); });
+    setTimeout(function () { if ($("#a4-scroll-overlay")) applyStdZoom("overlay"); }, 60);
+  }
+
+  function updateStdPreview() {
+    var st = state.standard;
+    var ctx = standardContext(st.id, st.machine || 0);
+    if (!ctx) return;
+    var slot = $("#print-sheet-slot");
+    if (slot) {
+      slot.innerHTML = stdSheetWrapHtml(stdPreviewInnerHtml(ctx, st), "inline");
+      state.stdZoom.inline = 1;
+      applyStdZoom("inline");
+    }
+    var btn = $("#std-orig-btn");
+    if (btn) {
+      btn.textContent = biText(st.showOriginal ? "std.showForm" : "std.originalPhoto");
+      btn.setAttribute("aria-label", biText(st.showOriginal ? "std.showFormAria" : "std.originalPhotoAria"));
+    }
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     DATA CENTER
+     ═══════════════════════════════════════════════════════════════ */
+  function dcFiltered() {
+    var dc = state.dc;
+    var q = dc.query.trim().toLowerCase();
+    if (!q) return ITEMS.slice();
+    var compact = q.replace(/[-\s]/g, "");
+    var typoQ = typoKey(q);
+    return ITEMS.filter(function (i) {
+      var hay = [i.code, i.sheet, i.name, i.rubber, i.cv, i.car, i.client, i.source].join(" ").toLowerCase();
+      return hay.indexOf(q) >= 0
+        || normalizeCode(i.code).indexOf(compact) >= 0
+        || normalizeCode(i.sheet).indexOf(compact) >= 0
+        || (typoQ.length >= 4 && (typoKey(i.code).indexOf(typoQ) >= 0 || typoKey(i.sheet).indexOf(typoQ) >= 0));
+    });
+  }
+
+  function renderDataCenter() {
+    var app = $("#app");
+    var dc = state.dc;
+    var pane = dc.pane === "backup" ? "backup" : "items";
+    var stats = getStats();
+    var tabsHtml = '<nav class="dc-tabs" role="tablist" aria-label="' + attr(biText("dc.tabsAria")) + '">' +
+      '<button type="button" class="dc-tab" role="tab" data-dc-pane="items" aria-selected="' + (pane === "items" ? "true" : "false") + '">' + bi("dc.tabItems") + '</button>' +
+      '<button type="button" class="dc-tab dc-tab-new" role="tab" data-action="new-custom" aria-selected="false"><span class="dc-plus" aria-hidden="true">＋</span>' + bi("dc.tabNew") + '</button>' +
+      '<button type="button" class="dc-tab" role="tab" data-dc-pane="backup" aria-selected="' + (pane === "backup" ? "true" : "false") + '">' + bi("dc.tabBackup") + '</button>' +
+      '</nav>';
+    var hero = '<header class="dc-hero">' +
+        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="dc-back">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+        '<h1>' + bi("dc.title") + '</h1>' +
+        '<p class="dc-hero-sub">' + bi(pane === "backup" ? "dc.subBackup" : "dc.subItems") + '</p>' +
+        '<div class="dc-stats-line"><span><b>' + stats.items + '</b>' + bi("dc.statItems") + '</span><span class="dot" aria-hidden="true">·</span><span><b>' + stats.standards + '</b>' + bi("dc.statStandards") + '</span><span class="dot" aria-hidden="true">·</span><span><b>' + stats.photos + '</b>' + bi("dc.statPhotos") + '</span></div>' +
+      '</header>';
+    var saved = dc.savedMsg ? '<p class="saved-msg dc-saved" role="status">' + esc(dc.savedMsg) + '</p>' : '';
+    var body;
+    if (pane === "items") {
+      body = '<section class="dc-pane" id="dc-pane-items">' +
+        '<div class="dc-search-row"><div class="dc-search-wrap">' +
+          '<span class="dc-search-ico" aria-hidden="true">⌕</span>' +
+          '<input id="dc-search" class="dc-search" type="search" placeholder="' + attr(biText("dc.searchPlaceholder")) + '" value="' + attr(dc.query) + '" autocomplete="off" aria-label="' + attr(biText("dc.searchAria")) + '">' +
+          '<button type="button" class="dc-clear" id="dc-clear" aria-label="' + attr(biText("dc.clearAria")) + '"' + (dc.query ? "" : " hidden") + '>×</button>' +
+        '</div></div>' +
+        '<div class="dc-filter-row" role="group" aria-label="' + attr(biText("dc.tabsAria")) + '">' +
+          '<button type="button" class="dc-chip" data-dc-tab="standard" aria-pressed="' + (dc.side === "check" ? "false" : "true") + '">' + bi("dc.filterAll") + '</button>' +
+          '<button type="button" class="dc-chip" data-dc-tab="check" aria-pressed="' + (dc.side === "check" ? "true" : "false") + '">' + bi("dc.filterCheck") + '</button>' +
+        '</div>' +
+        '<div id="dc-list-area"></div>' +
+      '</section>';
+    } else {
+      body = '<section class="dc-pane" id="dc-pane-backup">' +
+        '<div class="dc-tool-card"><div class="dc-tool-main"><h3>' + bi("dc.export") + '</h3><p>' + bi("dc.exportDesc") + '</p></div>' +
+          '<button type="button" class="btn btn-gold dc-tool-btn" data-action="export-backup">⬇ ' + bi("dc.export") + '</button></div>' +
+        '<div class="dc-tool-card"><div class="dc-tool-main"><h3>' + bi("dc.import") + '</h3><p>' + bi("dc.importDesc") + '</p></div>' +
+          '<button type="button" class="btn btn-ghost dc-tool-btn" data-action="import-backup">⬆ ' + bi("dc.import") + '</button></div>' +
+        '<input type="file" id="import-file" accept="application/json,.json" hidden aria-label="' + attr(biText("dc.importFileAria")) + '">' +
+        '<div class="dc-tool-card dc-tool-danger"><div class="dc-tool-main"><h3>' + bi("dc.resetAll") + '</h3><p>' + bi("dc.resetAllDesc") + '</p></div>' +
+          '<button type="button" class="btn btn-danger dc-tool-btn" data-action="reset-all-edits">' + bi("dc.resetAll") + '</button></div>' +
+      '</section>';
+    }
+    /* #10346 / #10355 — subtle creator credit at the bottom of the Data Center (never on printed A4 forms) */
+    var credit = '<footer class="credit-line dc-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></footer>';
+    app.innerHTML = '<main class="page dc-page">' + hero + tabsHtml + saved + body + credit + '</main>';
+
+    var search = $("#dc-search");
+    if (search && search.addEventListener) {
+      search.addEventListener("input", function () {
+        dc.query = search.value;
+        dc.visible = 60;
+        var clearBtn = $("#dc-clear");
+        if (clearBtn) clearBtn.hidden = !dc.query;
+        renderDcList();
+      });
+    }
+    var importInput = $("#import-file");
+    if (importInput && importInput.addEventListener) {
+      importInput.addEventListener("change", function () {
+        var file = importInput.files && importInput.files[0];
+        if (file) handleImportFile(file);
+        importInput.value = "";
+      });
+    }
+    if (pane === "items") renderDcList();
+  }
+
+  /* Compact machine badge for an item card: "81–90호기" for a continuous
+     range, "86호기" for a single machine, "75·81호기" for a few. */
+  function dcMachineBadgeText(i) {
+    var ms = Array.isArray(i.machineRange) && i.machineRange.length ? i.machineRange.slice() : Object.keys(i.machines || {}).map(Number);
+    ms = ms.map(Number).filter(function (n) { return isFinite(n) && n > 0; }).sort(function (a, b) { return a - b; });
+    if (!ms.length) return "";
+    var uniq = [];
+    ms.forEach(function (n) { if (uniq.indexOf(n) < 0) uniq.push(n); });
+    var lo = uniq[0], hi = uniq[uniq.length - 1];
+    if (uniq.length === 1) return lo + "호기";
+    if (uniq.length === hi - lo + 1) return lo + "–" + hi + "호기";
+    return uniq.slice(0, 3).join("·") + (uniq.length > 3 ? "…" : "") + "호기";
+  }
+
+  function renderDcList() {
+    var area = $("#dc-list-area");
+    if (!area) return;
+    var dc = state.dc;
+    var items = dcFiltered();
+    if (dc.side === "check") items = items.filter(function (i) { if (i.isUserAdded) return true; var c = getCheckSheet(i.id); return !!(c && !c.auto); });
+    var q = dc.query.trim();
+    var status = (q ? "“" + esc(q) + "” — " : "") + bi(q ? "dc.listStatusQ" : "dc.listStatusAll", { n: items.length });
+    var html = '<p class="dc-list-status" role="status">' + status + '</p>';
+    if (!items.length) {
+      html += '<div class="message-card">' + bi("dc.none") + '</div>';
+    } else {
+      html += '<ul class="dc-list">' + items.slice(0, dc.visible).map(function (i) {
+        var hasImg = i.images.length && itemImageUrl(i.images[0]);
+        var thumb = hasImg ? '<img src="' + attr(itemImageUrl(i.images[0])) + '" alt="" loading="lazy">' : '<span class="thumb-empty">' + bi("home.noPhoto") + '</span>';
+        var meta = [clean(i.rubber) && biText("home.rubberMeta") + " " + clean(i.rubber), clean(i.cv) && "C/V " + clean(i.cv), clean(i.car), clean(i.client)].filter(Boolean).join(" · ") || "—";
+        var dcTag = i.isUserAdded ? biText("home.userAdded") : shortSource(i.source);
+        var mBadge = dcMachineBadgeText(i);
+        return '<li><button type="button" class="dc-row" data-dc-item="' + i.id + '" aria-label="' + attr(biText("home.itemAria", { code: i.code, name: clean(i.name) || i.code })) + '">' +
+          '<span class="dc-row-thumb' + (hasImg ? "" : " empty") + '">' + thumb + '</span>' +
+          '<span class="dc-row-main">' +
+            '<span class="dc-row-code">' + esc(i.code) + '</span>' +
+            (clean(i.name) ? '<span class="dc-row-name">' + esc(clean(i.name)) + '</span>' : '') +
+            '<span class="dc-row-meta">' + esc(meta) + '</span>' +
+            '<span class="dc-badges">' + (dcTag ? '<span class="dc-row-tag">' + esc(dcTag) + '</span>' : '') + (mBadge ? '<span class="dc-mbadge">' + esc(mBadge) + '</span>' : '') + '</span>' +
+          '</span>' +
+          '<span class="dc-row-chev" aria-hidden="true">›</span></button></li>';
+      }).join("") + '</ul>';
+      if (items.length > dc.visible) {
+        html += '<button type="button" class="load-more" data-action="dc-more">' + bi("home.loadMore", { n: items.length - dc.visible }) + '</button>';
+      }
+    }
+    area.innerHTML = html;
+  }
+
+  /* ── backup export / import ───────────────────────────────────── */
+  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:"];
+
+  function exportBackup() {
+    var keys = {};
+    BACKUP_PREFIXES.forEach(function (p) {
+      lsKeysWithPrefix(p).forEach(function (k) { var v = lsGetRaw(k); if (v != null) keys[k] = v; });
+    });
+    var data = { app: "আইটেম সার্চ", kind: "aaittem-saarc-backup", version: 1, exportedAt: new Date().toISOString(), keys: keys };
+    var count = Object.keys(keys).length;
+    var blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var d = new Date();
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    var name = "item-search-backup-" + d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + ".json";
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.rel = "noopener";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { a.remove(); URL.revokeObjectURL(url); }, 60000);
+    toast(biText("dc.exportToast", { n: count }));
+  }
+
+  function handleImportFile(file) {
+    var reader = new FileReader();
+    reader.onerror = function () { toast(biText("dc.importErrRead")); };
+    reader.onload = function () {
+      var txt = String(reader.result || "");
+      var data;
+      try { data = JSON.parse(txt); } catch (e) { toast(biText("dc.importErrJson")); return; }
+      var entries = null;
+      if (data && typeof data === "object" && data.keys && typeof data.keys === "object") {
+        entries = data.keys;
+      } else if (data && typeof data === "object") {
+        entries = {};
+        Object.keys(data).forEach(function (k) {
+          if (BACKUP_PREFIXES.some(function (p) { return k.indexOf(p) === 0; })) entries[k] = data[k];
+        });
+      }
+      var valid = {};
+      if (entries) {
+        Object.keys(entries).forEach(function (k) {
+          if (!BACKUP_PREFIXES.some(function (p) { return k.indexOf(p) === 0; })) return;
+          var s = typeof entries[k] === "string" ? entries[k] : JSON.stringify(entries[k]);
+          try { JSON.parse(s); valid[k] = s; } catch (e) {}
+        });
+      }
+      var n = Object.keys(valid).length;
+      if (!n) { toast(biText("dc.importErrNone")); return; }
+      var when = data && data.exportedAt ? biText("dc.importWhen", { d: String(data.exportedAt).slice(0, 10) }) : "";
+      openModal({
+        titleHtml: bi("dc.importTitle"),
+        bodyHtml: bi("dc.importBody", { n: n }) + (when ? ' <span class="import-when">' + esc(when) + '</span>' : ''),
+        confirmLabel: biText("dc.importConfirm"),
+        cancelLabel: biText("dc.importCancel"),
+        onConfirm: function () {
+          Object.keys(valid).forEach(function (k) { lsSetRaw(k, valid[k]); });
+          reloadData();
+          state.dc.savedMsg = biText("dc.importSaved", { n: n });
+          renderDataCenter();
+          window.scrollTo(0, 0);
+          toast(biText("dc.importToast"));
+        }
+      });
+    };
+    reader.readAsText(file);
+  }
+
+  /* 백업 · 관리 — 지우기: every saved custom edit key (the same keys the
+     JSON backup exports) is removed and the original data comes back. */
+  function resetAllCustomEdits() {
+    BACKUP_PREFIXES.forEach(function (p) {
+      lsKeysWithPrefix(p).forEach(function (k) { lsRemove(k); });
+    });
+    reloadData();
+    state.dc.pane = "items";
+    state.dc.side = "standard";
+    state.dc.query = "";
+    state.dc.visible = 60;
+    state.dc.savedMsg = biText("dc.resetAllDone");
+    closeZoom();
+    toast(biText("dc.resetAllDone"));
+    renderDataCenter();
+    window.scrollTo(0, 0);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     ITEM EDITOR (add new / edit item: fields, 고무량, 작업조건표, note, extras)
+     ═══════════════════════════════════════════════════════════════ */
+  function nextUserId() {
+    var max = 999;
+    ITEMS.forEach(function (i) { if (i.id > max) max = i.id; });
+    lsKeysWithPrefix("user_items:").forEach(function (k) { var id = Number(k.slice("user_items:".length)); if (id > max) max = id; });
+    return max + 1;
+  }
+
+  function pickInitialCondMachine(cond) {
+    var hasData = function (m) { var f = cond.byMachine[String(m)] || {}; return Object.keys(f).some(function (k) { return f[k] !== ""; }); };
+    var fromSheet = (cond.sheetMachines || []).filter(hasData)[0];
+    if (fromSheet != null) return fromSheet;
+    var any = MACHINES.filter(hasData)[0];
+    if (any != null) return any;
+    if (cond.savedMachines && cond.savedMachines.length) return cond.savedMachines[0];
+    if (cond.sheetMachines && cond.sheetMachines.length) return cond.sheetMachines[0];
+    return 71;
+  }
+
+  /* ── Unified item editor (기본 · 사진 / 성형조건표 1P / 체크시트 2P) ──
+     The editor keeps a draft in memory (state.editItem.draft) so the three
+     tabs share one save: nothing is written to localStorage until 저장. */
+  var P1_GROUPS = [
+    { tk: "cond.g5", fields: [
+      { key: "heatUpper", k: "se.heatUpper", unit: "℃" }, { key: "heatLower", k: "se.heatLower", unit: "℃" },
+      { key: "moldTempUpper", k: "se.moldTempUpper", unit: "℃" }, { key: "moldTempLower", k: "se.moldTempLower", unit: "℃" },
+      { key: "chamberTemp", k: "sl.chamberTemp", unit: "℃" }, { key: "sprueTemp", k: "sl.sprueTemp", unit: "℃" }
+    ] },
+    { tk: "cond.g4", fields: [
+      { key: "cureTime", k: "sl.cureTime", unit: "초" }, { key: "chargeTime", k: "sl.chargeTime", unit: "초" },
+      { key: "injectionTime", k: "sl.injTime", unit: "초" }, { key: "moldOpenTime", k: "sl.moldOpenTime", unit: "초" },
+      { key: "gasVent", k: "sl.gasVent", unit: "초" }
+    ] },
+    { tk: "p1.gPress", fields: [
+      { key: "injectionPressure", k: "sl.injPressure", unit: "kgf/cm²" }, { key: "nozzle", k: "sl.nozzle", unit: "Φ" }
+    ] },
+    { tk: "p1.gInfo", fields: [
+      { key: "equipment", k: "sl.equipment" }, { key: "material", k: "sl.material" }
+    ] }
+  ];
+  var P1_KEY_SET = (function () {
+    var out = {};
+    P1_GROUPS.forEach(function (g) { g.fields.forEach(function (f) { out[f.key] = true; }); });
+    return out;
+  })();
+
+  /* Does the typed value already carry its unit ("170℃", "360초", "Φ6")? */
+  function stdFieldHasUnit(val, unit) {
+    var s = String(val == null ? "" : val);
+    if (!unit) return true;
+    if (unit === "℃") return /℃|°C|도/.test(s);
+    if (unit === "초") return /초/.test(s);
+    if (unit === "kgf/cm²") return /kgf|kg\/cm|이상/.test(s);
+    if (unit === "Φ") return /Φ|φ|파이|ø|Ø/i.test(s);
+    return s.indexOf(unit) >= 0;
+  }
+
+  /* What Page 1 (성형조건표) shows for this item on the active machine —
+     saved fields win, then grid-derived values, then template defaults. */
+  function buildEditorStdInit(id, machine) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return {};
+    var std = getStandard(item.id);
+    var full = getItemFull(item.id);
+    var eff = standardPrefillFields(item, std.fields, full, machine);
+    return initialStandardFields(item, eff);
+  }
+
+  function buildEditorDraft(id) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return null;
+    var std = getStandard(item.id);
+    var cond = getCondition(item.id);
+    var machine = getCheckMachine(item.id, 0);
+    var byMachine = {}, savedMachines = (cond.savedMachines || []).slice(), sheetMachines = (cond.sheetMachines || []).slice();
+    MACHINES.forEach(function (m) {
+      byMachine[String(m)] = Object.assign(emptyConditionFields(), (cond.byMachine && cond.byMachine[String(m)]) || {});
+    });
+    var injPsData = getInjPsData(item.id);
+    var injPsByMachine = {}, injPsSavedMachines = [];
+    MACHINES.forEach(function (m) {
+      var rows = injPsRowsFor(injPsData, m);
+      injPsByMachine[String(m)] = rows;
+      if (injPsRowsHaveAny(rows)) injPsSavedMachines.push(m);
+    });
+    var machineText = {};
+    MACHINES.forEach(function (m) {
+      machineText[String(m)] = item.machines[String(m)] !== undefined ? String(item.machines[String(m)]) : "";
+    });
+    var model = effectiveCheckModel(item.id, machine);
+    return {
+      id: item.id,
+      code: item.code, name: clean(item.name), rubber: clean(item.rubber), cv: clean(item.cv),
+      car: clean(item.car), client: clean(item.client), sheet: item.sheet, source: item.source,
+      note: item.note || "",
+      extras: item.extraFields.map(function (f) { return { label: f.label || "", value: f.value || "" }; }),
+      machineText: machineText,
+      machine: machine,
+      stdInit: buildEditorStdInit(item.id, machine),
+      stdPending: {},
+      photos: { mold: std.moldPhotoData || "", product: std.productPhotoData || "" },
+      photosInit: { mold: std.moldPhotoData || "", product: std.productPhotoData || "" },
+      cond: { machine: pickInitialCondMachine(cond), byMachine: byMachine, savedMachines: savedMachines, sheetMachines: sheetMachines, dirty: {},
+              injPs: injPsByMachine, injPsInit: JSON.parse(JSON.stringify(injPsByMachine)), injPsDirty: {}, injPsSavedMachines: injPsSavedMachines },
+      check: model ? checkDraftFromModel(model) : null,
+      dirty: false
+    };
+  }
+
+  function markEditorDirty() {
+    var ed = state.editItem;
+    if (ed && ed.draft) ed.draft.dirty = true;
+    if (ed) { ed.savedMsg = false; ed.formError = ""; }
+    var pill = $("#ed-dirty");
+    if (pill) pill.hidden = false;
+    var ok = $("#ed-saved-badge");
+    if (ok) ok.hidden = true;
+    var fe = $("#form-error");
+    if (fe) fe.hidden = true;
+  }
+
+  /* Read whatever the active tab currently shows into the draft. */
+  function captureEditorDraft() {
+    var ed = state.editItem, d = ed.draft;
+    if (!d) return;
+    var el = function (sel) { try { return document.querySelector(sel); } catch (e) { return null; } };
+    var e;
+    if ((e = el("#f-code"))) d.code = String(e.value || "").trim();
+    if ((e = el("#f-name"))) d.name = String(e.value || "").trim();
+    if ((e = el("#f-rubber"))) d.rubber = String(e.value || "").trim();
+    if ((e = el("#f-cv"))) d.cv = String(e.value || "").trim();
+    if ((e = el("#f-car"))) d.car = String(e.value || "").trim();
+    if ((e = el("#f-client"))) d.client = String(e.value || "").trim();
+    if ((e = el("#f-sheet"))) d.sheet = String(e.value || "").trim();
+    if ((e = el("#f-source"))) d.source = String(e.value || "").trim();
+    if ((e = el("#f-note"))) d.note = e.value || "";
+    $$("[data-extra-label]").forEach(function (inp) { var i = Number(inp.getAttribute("data-extra-label")); if (d.extras[i]) d.extras[i].label = inp.value; });
+    $$("[data-extra-value]").forEach(function (inp) { var i = Number(inp.getAttribute("data-extra-value")); if (d.extras[i]) d.extras[i].value = inp.value; });
+    $$("[data-machine-input]").forEach(function (inp) { d.machineText[inp.getAttribute("data-machine-input")] = inp.value; });
+    $$("[data-std-key]").forEach(function (inp) {
+      var key = inp.getAttribute("data-std-key");
+      var base = d.stdInit[key] === undefined ? "" : d.stdInit[key];
+      var v = inp.value == null ? "" : String(inp.value);
+      if (v !== base) d.stdPending[key] = v;
+      else if (Object.prototype.hasOwnProperty.call(d.stdPending, key)) delete d.stdPending[key];
+    });
+    $$("[data-cond-field]").forEach(function (inp) {
+      var m = String(d.cond.machine);
+      d.cond.byMachine[m][inp.getAttribute("data-cond-field")] = inp.value;
+    });
+    if (d.cond.injPs) {
+      $$("[data-injps-row]").forEach(function (inp) {
+        var mm = String(d.cond.machine), rk = inp.getAttribute("data-injps-row"), col = inp.getAttribute("data-injps-col");
+        if (!d.cond.injPs[mm]) d.cond.injPs[mm] = {};
+        if (!d.cond.injPs[mm][rk]) d.cond.injPs[mm][rk] = { p: "", s: "" };
+        d.cond.injPs[mm][rk][col] = inp.value;
+      });
+      MACHINES.forEach(function (mm) {
+        var k = String(mm);
+        var cur = d.cond.injPs[k] || {}, init = (d.cond.injPsInit && d.cond.injPsInit[k]) || {};
+        var diff = INJ_PS_ROWS.some(function (r) {
+          var a = cur[r.key] || {}, b = init[r.key] || {};
+          return String(a.p == null ? "" : a.p) !== String(b.p == null ? "" : b.p) || String(a.s == null ? "" : a.s) !== String(b.s == null ? "" : b.s);
+        });
+        if (diff) d.cond.injPsDirty[k] = true; else delete d.cond.injPsDirty[k];
+      });
+    }
+    if (d.check) {
+      $$(".chk-in").forEach(function (inp) {
+        var r = inp.getAttribute("data-chk-r"), c = inp.getAttribute("data-chk-c");
+        if (r == null || c == null) return;
+        var key = r + "," + c;
+        var v = inp.value == null ? "" : String(inp.value);
+        if (v !== (d.check.init[key] === undefined ? "" : d.check.init[key])) d.check.pending[key] = v;
+        else if (Object.prototype.hasOwnProperty.call(d.check.pending, key)) delete d.check.pending[key];
+      });
+    }
+  }
+
+  function updateUnitChip(inp) {
+    if (!inp || !inp.parentNode || !inp.parentNode.querySelector) return;
+    var unitEl = inp.parentNode.querySelector(".p1-unit");
+    if (!unitEl) return;
+    unitEl.hidden = stdFieldHasUnit(inp.value, unitEl.getAttribute("data-unit") || "");
+  }
+
+  /* Change the active 71–90호기 machine for Page 1 + Page 2 (keeps unsaved
+     edits, refreshes the machine-dependent effective values). */
+  function changeEditorMachine(m) {
+    var ed = state.editItem, d = ed.draft;
+    m = Math.round(Number(m));
+    if (!d || !isValidMachineNo(m)) return;
+    captureEditorDraft();
+    if (!setCheckMachine(ed.id, m)) return;
+    var checkPending = d.check ? d.check.pending : {};
+    var ymPending = d.check && d.check.ym ? d.check.ym : null;
+    var model = effectiveCheckModel(ed.id, m);
+    d.machine = m;
+    d.stdInit = buildEditorStdInit(ed.id, m);
+    d.check = model ? checkDraftFromModel(model) : null;
+    if (d.check) {
+      d.check.pending = checkPending;
+      if (ymPending) d.check.ym = ymPending;
+    }
+    render();
+  }
+
+  /* Save everything in the draft (all three tabs). Writes only to the
+     existing persistence keys: item_patch / user_items / cond_patch /
+     std_patch / check_patch / check_ym / check_machine. */
+  function saveItemEditorDraft(opts) {
+    opts = opts || {};
+    var ed = state.editItem;
+    var d = ed.draft;
+    if (!d) return false;
+    captureEditorDraft();
+    var item = ITEM_BY_ID.get(ed.id);
+    if (!item) return false;
+    var fail = function (msg, tab) {
+      ed.formError = msg;
+      ed.savedMsg = false;
+      if (tab && ed.tab !== tab) { ed.tab = tab; render(); window.scrollTo(0, 0); }
+      var fe = $("#form-error");
+      if (fe) { fe.textContent = msg; fe.hidden = false; }
+      toast(msg);
+      return false;
+    };
+    ed.formError = "";
+    if (!d.code) return fail(biText("ed.errCode"), "basic");
+
+    /* 호기별 고무 주입량 */
+    var machines = {};
+    for (var i = 0; i < MACHINES.length; i++) {
+      var m = MACHINES[i];
+      var raw = String(d.machineText[String(m)] || "").trim();
+      if (!raw) continue;
+      var n = Number(raw);
+      if (!isFinite(n) || n <= 0) return fail(biText("ed.errMachine", { m: m }), "basic");
+      machines[String(m)] = n;
+    }
+
+    /* 작업 조건표 (dirty machines only) */
+    var condChanged = {};
+    for (var j = 0; j < MACHINES.length; j++) {
+      var mj = MACHINES[j], k = String(mj);
+      if (!d.cond.dirty[k]) continue;
+      var flds = Object.assign(emptyConditionFields(), d.cond.byMachine[k] || {});
+      var cleaned = {};
+      CONDITION_KEYS.forEach(function (key) { cleaned[key] = String(flds[key] == null ? "" : flds[key]).trim(); });
+      var inj = cleaned.rubberInj || "";
+      if (inj && (!isFinite(Number(inj)) || Number(inj) <= 0)) {
+        d.cond.machine = mj;
+        return fail(biText("ed.errCond", { m: mj }), "p1");
+      }
+      if (inj === "") delete machines[k]; else machines[k] = Number(inj);
+      condChanged[k] = cleaned;
+    }
+
+    var extraFields = d.extras.map(function (f) { return { label: String(f.label || "").trim(), value: String(f.value || "").trim() }; })
+      .filter(function (f) { return f.label || f.value; });
+    var nowIso = new Date().toISOString();
+    var values = {
+      code: d.code,
+      name: String(d.name || "").trim(),
+      rubber: String(d.rubber || "").trim(),
+      cv: String(d.cv || "").trim(),
+      car: String(d.car || "").trim(),
+      client: String(d.client || "").trim(),
+      sheet: String(d.sheet || "").trim(),
+      source: String(d.source || "").trim(),
+      note: d.note || "",
+      extraFields: extraFields,
+      machines: machines,
+      updatedAt: nowIso
+    };
+    var savedId = item.id;
+    if (item.isUserAdded) {
+      var fullUser = Object.assign({}, item, values, {
+        grid: item.grid, images: item.images, isUserAdded: true,
+        machineRange: Object.keys(machines).map(Number).sort(function (a, b) { return a - b; })
+      });
+      delete fullUser._patched;
+      if (!lsSetJSON("user_items:" + savedId, fullUser)) return false;
+    } else {
+      var patch = {
+        code: values.code, name: values.name, rubber: values.rubber, cv: values.cv, car: values.car, client: values.client,
+        sheet: values.sheet, source: values.source, note: values.note, extraFields: values.extraFields,
+        machines: values.machines, updatedAt: nowIso
+      };
+      if (!lsSetJSON("item_patch:" + savedId, patch)) return false;
+    }
+    if (Object.keys(condChanged).length) {
+      var existingCond = lsGetJSON("cond_patch:" + savedId) || {};
+      Object.assign(existingCond, condChanged);
+      lsSetJSON("cond_patch:" + savedId, existingCond);
+    }
+
+    /* 인젝션 압,속 (압력% | 속도%) — per item + machine (dirty machines only) */
+    var injDirty = MACHINES.filter(function (mm) { return d.cond.injPsDirty && d.cond.injPsDirty[String(mm)]; });
+    if (injDirty.length) {
+      var injData = getInjPsData(savedId);
+      injDirty.forEach(function (mm) {
+        var k = String(mm);
+        var rows = (d.cond.injPs && d.cond.injPs[k]) || {};
+        var out = {};
+        INJ_PS_ROWS.forEach(function (r) {
+          var v = rows[r.key] || {};
+          var p = String(v.p == null ? "" : v.p).trim();
+          var s = String(v.s == null ? "" : v.s).trim();
+          if (p !== "" || s !== "") out[r.key] = { p: p, s: s };
+        });
+        if (Object.keys(out).length) injData[k] = out; else delete injData[k];
+      });
+      if (Object.keys(injData).length) { if (!lsSetJSON("inj_ps_patch:" + savedId, injData)) return false; }
+      else lsRemove("inj_ps_patch:" + savedId);
+    }
+
+    /* 성형조건표 (1P) — only the fields actually changed go to std_patch */
+    var changedStd = {};
+    Object.keys(d.stdPending).forEach(function (key) {
+      var cur = d.stdPending[key];
+      var base = d.stdInit[key] === undefined ? "" : d.stdInit[key];
+      if (String(cur) !== String(base)) changedStd[key] = cur;
+    });
+    var photosChanged = d.photos.mold !== d.photosInit.mold || d.photos.product !== d.photosInit.product;
+    if (Object.keys(changedStd).length || photosChanged) {
+      var existingStd = lsGetJSON("std_patch:" + savedId) || {};
+      var stdPatch = Object.assign({}, existingStd);
+      stdPatch.fields = Object.assign({}, existingStd.fields || {});
+      Object.keys(changedStd).forEach(function (key) { stdPatch.fields[key] = changedStd[key]; });
+      stdPatch.moldPhotoData = d.photos.mold || "";
+      stdPatch.productPhotoData = d.photos.product || "";
+      stdPatch.updatedAt = nowIso;
+      if (Object.prototype.hasOwnProperty.call(changedStd, "equipment") && stdPatch.auto === true) stdPatch.auto = false;
+      if (!lsSetJSON("std_patch:" + savedId, stdPatch)) return false;
+    }
+
+    /* 체크시트 (2P) — only the cells actually changed go to check_patch */
+    var checkChanged = false;
+    if (d.check) {
+      var cells = {};
+      Object.keys(d.check.pending).forEach(function (key) {
+        var v = d.check.pending[key];
+        var base = d.check.init[key] === undefined ? "" : d.check.init[key];
+        if (String(v) !== String(base)) cells[key] = v;
+      });
+      var ym = d.check.ym || d.check.model.ym;
+      var ymChanged = (Number(ym.y) !== Number(d.check.ym0.y) || Number(ym.m) !== Number(d.check.ym0.m));
+      if (ymChanged) setCheckYM(savedId, ym.y, ym.m);
+      if (Object.keys(cells).length) {
+        var cp = lsGetJSON("check_patch:" + savedId) || {};
+        cp.cells = Object.assign({}, (cp.cells && typeof cp.cells === "object") ? cp.cells : {}, cells);
+        cp.updatedAt = nowIso;
+        if (!lsSetJSON("check_patch:" + savedId, cp)) return false;
+        checkChanged = true;
+      }
+    }
+
+    reloadData();
+    var nextDraft = buildEditorDraft(savedId);
+    ed.draft = nextDraft;
+    ed.savedMsg = true;
+    ed.formError = "";
+    state.dc.savedMsg = checkChanged ? biText("cs.saved", { code: values.code }) : biText("ed.savedEdit", { code: values.code });
+    state.dc.pane = "items";
+    toast(biText("ed.savedToast"));
+    return true;
+  }
+
+  /* ── tab 1: 기본 · 사진 ─────────────────────────────────────── */
+  function editorBasicHtml(item, d) {
+    var fld = function (id, labelKey, val, opts) {
+      opts = opts || {};
+      return '<label class="field ed-field' + (opts.wide ? " wide" : "") + '"><span class="flabel">' + bi(labelKey) + (opts.req ? ' <span class="req">*</span>' : '') + '</span>' +
+        '<input id="' + id + '" class="input' + (opts.mono ? " mono-input" : "") + '" type="text" aria-label="' + attr(biText(labelKey)) + '" autocomplete="off" spellcheck="false"' +
+        (opts.placeholder ? ' placeholder="' + attr(biText(opts.placeholder)) + '"' : "") + ' value="' + attr(val) + '"></label>';
+    };
+    var machineInputs = MACHINES.map(function (m) {
+      var v = d.machineText[String(m)] || "";
+      return '<label class="machine-input-label"><span class="ml">' + m + '호기</span><input type="text" inputmode="decimal" data-machine-input="' + m + '" aria-label="' + attr(biText("ed.machineInputAria", { m: m })) + '" placeholder="—" autocomplete="off" value="' + attr(v) + '"></label>';
+    }).join("");
+    var extraRows = d.extras.map(function (f, i) {
+      return '<div class="extra-row"><input class="input" type="text" data-extra-label="' + i + '" aria-label="' + attr(biText("ed.extraLabelAria", { i: i + 1 })) + '" placeholder="' + attr(biText("ed.extraLabelPh")) + '" autocomplete="off" value="' + attr(f.label) + '">' +
+        '<input class="input" type="text" data-extra-value="' + i + '" aria-label="' + attr(biText("ed.extraValueAria", { i: i + 1 })) + '" placeholder="' + attr(biText("ed.extraValuePh")) + '" autocomplete="off" value="' + attr(f.value) + '">' +
+        '<button type="button" class="extra-del" data-extra-del="' + i + '" aria-label="' + attr(biText("ed.extraDelAria", { i: i + 1 })) + '">×</button></div>';
+    }).join("");
+    var prodSrc = d.photos.product || (item.images[0] ? itemImageUrl(item.images[0]) : "");
+    var photoCard = function (kind, titleKey, src, canRemove) {
+      return '<div class="photo-edit-card" id="photo-card-' + kind + '"><h4>' + bi(titleKey) + '</h4>' +
+        '<div id="photo-preview-' + kind + '">' + (src ? '<img src="' + attr(src) + '" alt="' + attr(biText(titleKey)) + '">' : '<p class="photo-none">' + bi("se.noPhoto") + '</p>') + '</div>' +
+        '<div class="photo-btns"><label class="file-label">' + bi("se.addPhoto") + '<input type="file" id="std-photo-' + kind + '" accept="image/jpeg,image/png,image/webp" aria-label="' + attr(biText(kind === "mold" ? "se.photoMoldAria" : "se.photoProductAria")) + '"></label>' +
+        '<button type="button" class="btn btn-danger btn-sm" id="std-photo-remove-' + kind + '"' + (canRemove ? "" : " hidden") + '>' + bi("se.removePhoto") + '</button></div></div>';
+    };
+    var delZone = item.isUserAdded ? '<div class="delete-zone"><button type="button" class="btn btn-danger" id="delete-ask" data-action="delete-user-ask">' + bi("ed.deleteAsk") + '</button>' +
+        '<div id="delete-confirm" hidden><p class="inline-confirm">' + bi("ed.deleteConfirm") + '</p>' +
+        '<div class="row-wrap"><button type="button" class="btn btn-danger" data-action="delete-user-confirm">' + bi("ed.deleteYes") + '</button><button type="button" class="btn btn-ghost" data-action="delete-user-cancel">' + bi("ed.cancel") + '</button></div></div></div>' : "";
+    return '<section class="ed-card">' +
+        '<h3 class="ed-card-h">' + bi("cs.formMeta") + '</h3>' +
+        '<div class="ed-grid">' +
+          fld("f-code", "ed.code", d.code, { req: true, mono: true, wide: true, placeholder: "ed.codePlaceholder" }) +
+          fld("f-name", "ed.name", d.name, { wide: true }) +
+          fld("f-car", "ed.car", d.car) +
+          fld("f-rubber", "ed.rubber", d.rubber, { mono: true }) +
+          fld("f-cv", "ed.cv", d.cv, { mono: true }) +
+          fld("f-client", "ed.client", d.client) +
+        '</div>' +
+        '<p class="field-error" id="code-error" role="alert" hidden></p>' +
+        '<label class="field ed-field" style="margin-top:12px"><span class="flabel">' + bi("ed.note") + '</span><textarea id="f-note" class="textarea" aria-label="' + attr(biText("ed.note")) + '" placeholder="' + attr(biText("ed.notePlaceholder")) + '" rows="2">' + esc(d.note || "") + '</textarea></label>' +
+        '<details class="ed-more"><summary>' + bi("ed.extrasTitle") + '</summary>' +
+          '<p class="form-hint">' + bi("ed.extrasHint") + '</p><div class="extra-rows" id="extra-rows">' + extraRows + '</div>' +
+          '<button type="button" class="add-extra" id="add-extra">＋ ' + bi("ed.extrasAdd") + '</button></details>' +
+      '</section>' +
+      '<section class="ed-card">' +
+        '<h3 class="ed-card-h">' + bi("se.secPhotos") + '</h3>' +
+        '<div class="photo-edit-grid">' + photoCard("product", "se.productPhoto", prodSrc, !!d.photos.product) + photoCard("mold", "se.moldPhoto", d.photos.mold || "", !!d.photos.mold) + '</div>' +
+        '<p class="field-error" id="photo-error" role="alert" hidden></p>' +
+      '</section>' +
+      '<section class="ed-card">' +
+        '<h3 class="ed-card-h">' + bi("ed.machineSection") + '</h3>' +
+        '<p class="form-hint">' + bi("ed.machineHint") + '</p>' +
+        '<div class="machine-inputs" id="machine-inputs">' + machineInputs + '</div>' +
+        '<p class="field-error" id="machine-error" role="alert" hidden></p>' +
+      '</section>' + delZone;
+  }
+
+  /* ── tab 2: 성형조건표 (1P) ─────────────────────────────────── */
+  function editorP1Html(item, d) {
+    var valOf = function (key) {
+      var has = Object.prototype.hasOwnProperty.call(d.stdPending, key);
+      var v = has ? d.stdPending[key] : (d.stdInit[key] === undefined ? "" : d.stdInit[key]);
+      return v == null ? "" : String(v);
+    };
+    var groupsHtml = P1_GROUPS.map(function (g) {
+      return '<div class="p1-group"><h4 class="p1-group-h">' + bi(g.tk) + '</h4><div class="p1-grid">' + g.fields.map(function (f) {
+        var val = valOf(f.key);
+        var showUnit = f.unit && !stdFieldHasUnit(val, f.unit);
+        return '<label class="p1-field"><span class="p1-fl">' + bi(f.k) + '</span>' +
+          '<span class="p1-inputwrap"><input type="text" data-std-key="' + f.key + '" aria-label="' + attr(biText(f.k)) + '" autocomplete="off" spellcheck="false" value="' + attr(val) + '">' +
+          (f.unit ? '<span class="p1-unit" data-unit="' + attr(f.unit) + '"' + (showUnit ? "" : " hidden") + '>' + esc(f.unit) + '</span>' : '') +
+          '</span></label>';
+      }).join("") + '</div></div>';
+    }).join("");
+
+    var stdInput = function (key, labelKey, wide) {
+      return '<label class="std-field' + (wide ? " wide" : "") + '"><span class="sl">' + bi(labelKey) + '</span><input type="text" data-std-key="' + key + '" aria-label="' + attr(biText(labelKey)) + '" autocomplete="off" spellcheck="false" value="' + attr(valOf(key)) + '"></label>';
+    };
+    var moreSections = STD_SECTIONS.map(function (sec) {
+      var fields = sec.fields.filter(function (f) { return !P1_KEY_SET[f.key]; });
+      if (!fields.length) return "";
+      return '<h4 class="p1-more-h">' + bi(sec.tk) + '</h4><div class="std-fields">' + fields.map(function (f) { return stdInput(f.key, f.k, !!f.wide); }).join("") + '</div>';
+    }).join("");
+    var inspHtml = [1, 2, 3, 4].map(function (n) {
+      return '<div class="photo-edit-card" style="margin-top:8px"><p class="xs bold muted" style="margin:0">NO ' + n + '</p><div class="std-fields">' +
+        STD_INSPECTION_COLS.map(function (c) { return stdInput("insp" + n + c.suffix, c.k, c.suffix === "Item"); }).join("") + '</div></div>';
+    }).join("");
+    var moreHtml = '<details class="ed-more ed-more-std"><summary>' + bi("ed.stdMore") + '</summary>' + moreSections +
+      '<h4 class="p1-more-h">' + bi("se.secInsp") + '</h4>' + inspHtml +
+      '<div class="stack" style="margin-top:12px">' +
+        '<label class="std-field"><span class="sl" style="font-size:14px;font-weight:800;color:var(--text)">' + bi("se.abnormal") + ' <span class="muted" style="font-weight:500">' + bi("se.abnormalSub") + '</span></span><textarea data-std-key="abnormal" class="textarea" rows="4" aria-label="' + attr(biText("se.abnormal")) + '">' + esc(valOf("abnormal")) + '</textarea></label>' +
+        '<label class="std-field"><span class="sl" style="font-size:14px;font-weight:800;color:var(--text)">' + bi("se.important") + ' <span class="muted" style="font-weight:500">' + bi("se.importantSub") + '</span></span><textarea data-std-key="important" class="textarea" rows="3" aria-label="' + attr(biText("se.important")) + '">' + esc(valOf("important")) + '</textarea></label>' +
+      '</div></details>';
+
+    var condHtml = '<details class="ed-more ed-more-cond"><summary>' + bi("ed.condSection") + '</summary>' +
+      '<p class="form-hint">' + bi("ed.condHint") + '</p>' +
+      '<div class="cond-machine-grid" id="cond-machine-grid" role="group" aria-label="' + attr(biText("ed.condGridAria")) + '"></div>' +
+      '<p class="cond-legend">' + bi("ed.condLegend") + '</p>' +
+      '<p class="cond-status" id="cond-status" role="status"></p>' +
+      '<div id="cond-warning"></div><div id="cond-fields"></div>' +
+      '<p class="field-error" id="cond-error" role="alert" hidden></p>' +
+    '</details>';
+
+    return '<section class="ed-card ed-p1">' +
+      '<p class="ed-p1-note">' + bi("std.note") + '</p>' +
+      groupsHtml + moreHtml + condHtml +
+    '</section>';
+  }
+
+  /* ── tab 3: 체크시트 (2P) — the EFFECTIVE values Page 2 prints ── */
+  function editorP2Html(item, d) {
+    var cd = d.check;
+    if (!cd) return '<section class="ed-card"><p class="form-hint">' + bi("cs.noSheet") + '</p></section>';
+    var model = cd.model;
+    var f = checkFormFieldsHtml(model);
+    var ym = cd.ym || model.ym;
+    return '<section class="ed-card chk-form ed-p2card">' +
+      '<p class="form-hint ed-p2-note">' + bi("cs.effectiveNote") + '</p>' +
+      '<div class="chk-form-section">' +
+        '<h3 class="chk-form-h">' + bi("cs.formMeta") + '</h3>' +
+        '<div class="chk-form-grid">' +
+          '<div class="field chk-form-field chk-form-ym"><span class="flabel">' + bi("cs.ymTitle") + '</span>' +
+            '<span class="chk-ym-pill">' +
+              '<select id="chk-f-year" class="chk-ym-sel" aria-label="' + attr(biText("cs.yearAria")) + '">' + checkYearOptions(ym.y) + '</select>' +
+              '<select id="chk-f-month" class="chk-ym-sel" aria-label="' + attr(biText("cs.monthAria")) + '">' + checkMonthOptions(ym.m) + '</select>' +
+            '</span></div>' +
+          f.metaHtml +
+        '</div>' +
+      '</div>' +
+      '<div class="chk-form-section">' +
+        '<h3 class="chk-form-h">' + bi("cs.formItems") + '</h3>' +
+        '<div class="chk-item-list">' + f.cardsHtml + '</div>' +
+      '</div>' +
+      '<details class="chk-raw-details">' +
+        '<summary>' + bi("cs.rawGrid") + '</summary>' +
+        '<div class="chk-edit-scroll" id="chk-edit-scroll">' + checkSheetRawHtml(model.check, {}) + '</div>' +
+      '</details>' +
+      '<div class="ed-reset-row"><button type="button" class="btn btn-ghost btn-sm" data-action="chk-reset">' + bi("cs.reset") + '</button></div>' +
+    '</section>';
+  }
+
+  /* 2026-12-25 #9871 — one 기계 조건 group's rows. Fields sharing a `pair`
+     (gasPsP + gasPsS) merge into one 가스배기 압력·속도 row with two clean
+     side-by-side inputs (압력 | 속도, % unit hint); a field with `unitKey`
+     gets its unit chip (가스 배출 횟수 · 회). Values come straight from the
+     per-machine draft and stay "" until the user types (#9294). */
+  function condFieldsInnerHtml(group, vals, m) {
+    var out = [];
+    var seenPair = {};
+    var vOf = function (key) { var v = vals ? vals[key] : ""; return v == null ? "" : String(v); };
+    group.fields.forEach(function (f) {
+      if (f.pair) {
+        if (seenPair[f.pair]) return;
+        seenPair[f.pair] = true;
+        var mates = group.fields.filter(function (x) { return x.pair === f.pair; });
+        var cells = mates.map(function (mf) {
+          return '<label class="cond-pair-cell"><span class="cond-pair-h">' + bi(mf.k) + '</span>' +
+            '<span class="cond-inp-box"><input type="text" class="' + (condHasUnit(vOf(mf.key), "cf.pctUnit") ? "has-unit" : "") + '" inputmode="decimal" autocomplete="off" spellcheck="false" data-cond-field="' + mf.key + '" data-cond-unit="cf.pctUnit" aria-label="' + attr(m + '호기 ' + biText(mf.k)) + '" placeholder="—" value="' + attr(vOf(mf.key)) + '"><span class="cond-unit" aria-hidden="true">' + esc(unitLabel("cf.pctUnit")) + '</span></span></label>';
+        }).join("");
+        out.push('<div class="cond-field cond-field-pair" data-cond-pair="' + attr(f.pair) + '"><span class="cl">' + bi(f.pairKey) + '</span><div class="cond-pair">' + cells + '</div></div>');
+        return;
+      }
+      if (f.unitKey) {
+        out.push('<label class="cond-field cond-field-unit"><span class="cl">' + bi(f.k) + '</span>' +
+          '<span class="cond-inp-box"><input type="text" class="' + (condHasUnit(vOf(f.key), f.unitKey) ? "has-unit" : "") + '" inputmode="numeric" autocomplete="off" spellcheck="false" data-cond-field="' + f.key + '" data-cond-unit="' + f.unitKey + '" aria-label="' + attr(m + '호기 ' + biText(f.k)) + '" placeholder="—" value="' + attr(vOf(f.key)) + '"><span class="cond-unit" aria-hidden="true">' + esc(unitLabel(f.unitKey)) + '</span></span></label>');
+        return;
+      }
+      out.push('<label class="cond-field"><span class="cl">' + bi(f.k) + '</span><input type="text" data-cond-field="' + f.key + '" aria-label="' + attr(m + '호기 ' + biText(f.k)) + '" placeholder="—" autocomplete="off" value="' + attr(vOf(f.key)) + '"></label>');
+    });
+    return out.join("");
+  }
+
+  /* ── 호기별 작업 조건표 editor (cond_patch) inside the 1P tab ─── */
+  function bindEditorCond(d, onDirty) {
+    var grid = $("#cond-machine-grid"), fields = $("#cond-fields"), status = $("#cond-status"), warning = $("#cond-warning"), err = $("#cond-error");
+    if (!grid || !fields) return;
+    var cond = d.cond;
+    var hasCondData = function (m) {
+      var f = cond.byMachine[String(m)] || {};
+      return Object.keys(f).some(function (k) { return String(f[k] || "") !== ""; });
+    };
+    var readInputs = function () {
+      var m = String(cond.machine);
+      $$("[data-cond-field]", fields).forEach(function (inp) {
+        cond.byMachine[m][inp.getAttribute("data-cond-field")] = inp.value;
+      });
+      if (cond.injPs) {
+        $$("[data-injps-row]", fields).forEach(function (inp) {
+          var rk = inp.getAttribute("data-injps-row"), col = inp.getAttribute("data-injps-col");
+          if (!cond.injPs[m]) cond.injPs[m] = {};
+          if (!cond.injPs[m][rk]) cond.injPs[m][rk] = { p: "", s: "" };
+          cond.injPs[m][rk][col] = inp.value;
+        });
+      }
+    };
+    var renderButtons = function () {
+      grid.innerHTML = MACHINES.map(function (m) {
+        var selected = m === cond.machine;
+        var saved = cond.savedMachines.indexOf(m) >= 0 || (cond.injPsSavedMachines || []).indexOf(m) >= 0 || !!cond.dirty[String(m)] || !!(cond.injPsDirty && cond.injPsDirty[String(m)]);
+        var data = hasCondData(m);
+        return '<button type="button" class="cond-machine-btn ' + (data ? "has-data" : "no-data") + '" data-cond-machine="' + m + '" aria-pressed="' + (selected ? "true" : "false") + '" aria-label="' + attr(biText(data ? "ed.condMachineAriaHas" : "ed.condMachineAriaNo", { m: m })) + '">' + m + '호기' +
+          (saved ? '<span class="dot saved" aria-hidden="true"></span>' : '') +
+          (data ? '<span class="dot data" aria-hidden="true"></span>' : '') + '</button>';
+      }).join("");
+      $$(".cond-machine-btn", grid).forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var next = Number(btn.getAttribute("data-cond-machine"));
+          if (next === cond.machine) return;
+          readInputs();
+          cond.machine = next;
+          if (err) { err.hidden = true; err.textContent = ""; }
+          renderButtons(); renderFields();
+        });
+      });
+    };
+    var renderFields = function () {
+      var m = cond.machine, mKey = String(m);
+      var data = hasCondData(m);
+      var saved = cond.savedMachines.indexOf(m) >= 0;
+      if (status) status.textContent = biText(cond.dirty[mKey] ? "ed.condStatusDirty" : saved ? "ed.condStatusSaved" : data ? "ed.condStatusSheet" : "ed.condStatusNone", { m: m });
+      if (warning) warning.innerHTML = !data ? '<p class="cond-warning">' + bi("ed.condWarn", { m: m }) + '</p>' : "";
+      fields.innerHTML = CONDITION_GROUPS.map(function (group) {
+        var gHtml = '<div class="cond-group"><h3>' + bi(group.tk) + '</h3><div class="cond-fields">' + condFieldsInnerHtml(group, cond.byMachine[mKey] || {}, m) + '</div></div>';
+        /* 인젝션 압,속 (압력% | 속도%) card sits right below 위치 설정 */
+        if (group.tk === "cond.g1") gHtml += injPsCardHtml(m, (cond.injPs && cond.injPs[mKey]) || null);
+        return gHtml;
+      }).join("");
+      $$("[data-cond-field]", fields).forEach(function (inp) {
+        inp.addEventListener("input", function () {
+          var key = inp.getAttribute("data-cond-field");
+          cond.byMachine[mKey][key] = inp.value;
+          cond.dirty[mKey] = true;
+          if (inp.classList) inp.classList.toggle("has-unit", condHasUnit(inp.value, inp.getAttribute("data-cond-unit") || "cf.pctUnit"));
+          if (key === "rubberInj") {
+            d.machineText[mKey] = inp.value;
+            var mInput = document.querySelector('[data-machine-input="' + m + '"]');
+            if (mInput) mInput.value = inp.value;
+          }
+          if (status) status.textContent = biText("ed.condStatusDirty", { m: m });
+          if (onDirty) onDirty();
+          renderButtons();
+        });
+      });
+      $$("[data-injps-row]", fields).forEach(function (inp) {
+        inp.addEventListener("input", function () {
+          var rk = inp.getAttribute("data-injps-row"), col = inp.getAttribute("data-injps-col");
+          if (!cond.injPs[mKey]) cond.injPs[mKey] = {};
+          if (!cond.injPs[mKey][rk]) cond.injPs[mKey][rk] = { p: "", s: "" };
+          cond.injPs[mKey][rk][col] = inp.value;
+          cond.injPsDirty[mKey] = true;
+          inp.classList.toggle("has-unit", String(inp.value || "").indexOf("%") >= 0);
+          if (status) status.textContent = biText("ed.condStatusDirty", { m: m });
+          if (onDirty) onDirty();
+          renderButtons();
+        });
+      });
+    };
+    renderButtons();
+    renderFields();
+  }
+
+  function renderItemEditorView() {
+    var app = $("#app");
+    var ed = state.editItem;
+    var item = ed.id == null ? null : ITEM_BY_ID.get(Number(ed.id));
+    if (!item) {
+      app.innerHTML = '<main class="page"><button type="button" class="btn-back" data-action="editor-cancel">← ' + bi("ed.back") + '</button><div class="message-card" style="margin-top:12px">' + bi("ed.notFound") + '</div></main>';
+      return;
+    }
+    if (!ed.draft || ed.draft.id !== item.id) {
+      ed.draft = buildEditorDraft(item.id);
+      ed.savedMsg = false;
+      ed.formError = "";
+    }
+    var d = ed.draft;
+    var tab = ed.tab === "p1" || ed.tab === "p2" ? ed.tab : "basic";
+    ed.tab = tab;
+
+    var tabsHtml = '<div class="ed-tabs" role="tablist" aria-label="' + attr(biText("ed.tabsAria")) + '">' +
+      [["basic", "ed.tabBasic"], ["p1", "ed.tabP1"], ["p2", "ed.tabP2"]].map(function (t) {
+        return '<button type="button" class="ed-tab" role="tab" data-ed-tab="' + t[0] + '" aria-selected="' + (tab === t[0] ? "true" : "false") + '">' + bi(t[1]) + '</button>';
+      }).join("") + '</div>';
+
+    var body = tab === "p1" ? editorP1Html(item, d) : (tab === "p2" ? editorP2Html(item, d) : editorBasicHtml(item, d));
+
+    var machSel = '<label class="ed-mach-sel-l" for="ed-machine-sel">' + bi("ed.machineSelect") + '</label>' +
+      '<span class="ed-mach-wrap"><select id="ed-machine-sel" class="ed-machine-sel" data-ed-machine aria-label="' + attr(biText("ed.machineSelect")) + '">' + checkMachineOptions(d.machine) + '</select></span>';
+    var quickbar = '<div class="ed-quickbar">' + (tab === "basic" ? '<span class="spacer"></span>' : machSel + '<span class="spacer"></span>') +
+      '<button type="button" class="ed-preview-btn" data-action="editor-preview">▤ ' + bi("ed.previewBtn") + '</button></div>';
+
+    app.innerHTML = '<main class="page ed-page">' +
+      '<div class="ed-top">' +
+        '<button type="button" class="btn-back ed-back" data-action="editor-cancel">← ' + bi(ed.returnTo === "detail" ? "ed.back" : "dc.back") + '</button>' +
+        '<div class="ed-top-main"><p class="ed-code">' + esc(item.code) + '</p>' + (clean(item.name) ? '<p class="ed-name">' + esc(clean(item.name)) + '</p>' : '') + '</div>' +
+        '<div class="ed-state-col">' +
+          '<span class="ed-dirty" id="ed-dirty"' + (d.dirty ? "" : " hidden") + '>● ' + bi("ed.unsaved") + '</span>' +
+          '<span class="ed-saved" id="ed-saved-badge"' + (ed.savedMsg && !d.dirty ? "" : " hidden") + '>' + bi("ed.savedBadge") + '</span>' +
+        '</div>' +
+      '</div>' +
+      tabsHtml + quickbar +
+      '<div id="ed-body">' + body + '</div>' +
+      '<p class="form-error-box" id="form-error" role="alert"' + (ed.formError ? "" : " hidden") + '>' + esc(ed.formError || "") + '</p>' +
+      '<div class="sticky-actions ed-sticky">' +
+        '<button type="button" class="btn btn-ghost" data-action="editor-cancel">' + bi("ed.cancel") + '</button>' +
+        '<button type="button" class="btn btn-gold" id="save-item">' + bi("ed.save") + '</button>' +
+      '</div>' +
+      '</main>';
+
+    var bodyEl = $("#ed-body");
+    if (bodyEl) {
+      $$("input, textarea, select", bodyEl).forEach(function (el) {
+        el.addEventListener("input", function () {
+          markEditorDirty();
+          if (el.getAttribute("data-std-key")) updateUnitChip(el);
+        });
+        el.addEventListener("change", function () { markEditorDirty(); });
+      });
+    }
+
+    /* active machine select (1P / 2P quickbar) */
+    var edMach = $("#ed-machine-sel");
+    if (edMach && edMach.addEventListener) {
+      edMach.addEventListener("change", function () { changeEditorMachine(edMach.value); });
+    }
+
+    /* year / month selects (2P) */
+    var fy = $("#chk-f-year"), fm = $("#chk-f-month");
+    if (fy && fy.addEventListener && d.check) {
+      fy.addEventListener("change", function () {
+        var cur = d.check.ym || d.check.model.ym;
+        d.check.ym = { y: Number(fy.value), m: cur.m };
+        markEditorDirty();
+      });
+    }
+    if (fm && fm.addEventListener && d.check) {
+      fm.addEventListener("change", function () {
+        var cur = d.check.ym || d.check.model.ym;
+        d.check.ym = { y: cur.y, m: Number(fm.value) };
+        markEditorDirty();
+      });
+    }
+
+    if (tab === "p1") bindEditorCond(d, markEditorDirty);
+
+    if (tab === "basic") {
+      $$('input[type="file"][id^="std-photo-"]').forEach(function (input) {
+        input.addEventListener("change", function () {
+          var kind = input.id === "std-photo-mold" ? "mold" : "product";
+          var file = input.files && input.files[0];
+          var photoError = $("#photo-error");
+          if (photoError) { photoError.hidden = true; photoError.textContent = ""; }
+          input.value = "";
+          if (!file) return;
+          if (["image/jpeg", "image/png", "image/webp"].indexOf(file.type) < 0) {
+            if (photoError) { photoError.textContent = biText("se.errType"); photoError.hidden = false; }
+            return;
+          }
+          compressImageFile(file, 1400, 0.82).then(function (dataUrl) {
+            captureEditorDraft();
+            d.photos[kind] = dataUrl;
+            markEditorDirty();
+            render();
+            toast(biText("se.photoAdded"));
+          }).catch(function () {
+            if (photoError) { photoError.textContent = biText("se.errRead"); photoError.hidden = false; }
+          });
+        });
+      });
+      var rmMold = $("#std-photo-remove-mold"), rmProd = $("#std-photo-remove-product");
+      if (rmMold && rmMold.addEventListener) rmMold.addEventListener("click", function () { captureEditorDraft(); d.photos.mold = ""; markEditorDirty(); render(); });
+      if (rmProd && rmProd.addEventListener) rmProd.addEventListener("click", function () { captureEditorDraft(); d.photos.product = ""; markEditorDirty(); render(); });
+      var addExtra = $("#add-extra");
+      if (addExtra && addExtra.addEventListener) addExtra.addEventListener("click", function () { captureEditorDraft(); d.extras.push({ label: "", value: "" }); markEditorDirty(); render(); });
+      $$("[data-extra-del]").forEach(function (btn) {
+        btn.addEventListener("click", function () { captureEditorDraft(); d.extras.splice(Number(btn.getAttribute("data-extra-del")), 1); markEditorDirty(); render(); });
+      });
+    }
+
+    var saveBtn = $("#save-item");
+    if (saveBtn && saveBtn.addEventListener) {
+      saveBtn.addEventListener("click", function () {
+        if (saveItemEditorDraft()) { render(); window.scrollTo(0, 0); }
+      });
+    }
+  }
+
+  function deleteUserItem(id) {
+    lsRemove("user_items:" + id);
+    lsRemove("cond_patch:" + id);
+    lsRemove("inj_ps_patch:" + id);
+    lsRemove("std_patch:" + id);
+    lsRemove("item_patch:" + id);
+    lsRemove("check_patch:" + id);
+    reloadData();
+    state.dc.savedMsg = biText("ed.deleted");
+    state.view = "dataCenter";
+    closeZoom();
+    render();
+    window.scrollTo(0, 0);
+    toast(biText("ed.deleted"));
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     STANDARD EDITOR (성형작업표준서 form)
+     ═══════════════════════════════════════════════════════════════ */
+  var STD_SECTIONS = [
+    { tk: "se.sec1", fields: [
+      { key: "car", k: "sl.car" }, { key: "name", k: "sl.name" }, { key: "code", k: "sl.code", wide: true },
+      { key: "equipment", k: "sl.equipment" }, { key: "processNo", k: "sl.processNo" }, { key: "processName", k: "sl.processName" },
+      { key: "material", k: "sl.material" }, { key: "cycleTime", k: "sl.cycleTime" }, { key: "prodPerHour", k: "sl.prodPerHour" },
+      { key: "cv", k: "sl.cv" }, { key: "yearlyQty", k: "sl.yearlyQty" }, { key: "written", k: "sl.written" },
+      { key: "reviewed", k: "sl.reviewed" }, { key: "approved", k: "sl.approved" }, { key: "distribution", k: "sl.distribution" }
+    ] },
+    { tk: "se.sec2", fields: [
+      { key: "revision", k: "sl.revision" }, { key: "revisionDate", k: "sl.revisionDate" }, { key: "revisionReason", k: "sl.revisionReason", wide: true },
+      { key: "revisionConfirm", k: "sl.confirm" }, { key: "revisionNote", k: "sl.note" }
+    ] },
+    { tk: "se.sec3", fields: [
+      { key: "heatUpper", k: "se.heatUpper" }, { key: "heatLower", k: "se.heatLower" }, { key: "heatMethod", k: "se.heatMethod" },
+      { key: "moldTempUpper", k: "se.moldTempUpper" }, { key: "moldTempLower", k: "se.moldTempLower" }, { key: "moldTempMethod", k: "se.moldTempMethod" },
+      { key: "chamberTemp", k: "sl.chamberTemp" }, { key: "chamberMethod", k: "se.chamberMethod" }, { key: "sprueTemp", k: "sl.sprueTemp" },
+      { key: "sprueMethod", k: "se.sprueMethod" }, { key: "cureTime", k: "sl.cureTime" }, { key: "cureMethod", k: "se.cureMethod" },
+      { key: "injectionPressure", k: "sl.injPressure" }, { key: "injectionPressureMethod", k: "se.injPressureMethod" },
+      { key: "moldOpenTime", k: "sl.moldOpenTime" }, { key: "moldOpenMethod", k: "se.moldOpenMethod" }
+    ] },
+    { tk: "se.sec4", fields: [
+      { key: "meterTotal", k: "sl.meterTotal" }, { key: "meter1", k: "se.meter1" }, { key: "meter2", k: "se.meter2" },
+      { key: "meter3", k: "se.meter3" }, { key: "meterMethod", k: "se.meterMethod" }, { key: "chargeTime", k: "sl.chargeTime" },
+      { key: "chargeMethod", k: "se.chargeMethod" }, { key: "injectionTime", k: "sl.injTime" }, { key: "injectionTimeMethod", k: "se.injTimeMethod" },
+      { key: "inj1a", k: "se.inj1a" }, { key: "inj1b", k: "se.inj1b" }, { key: "inj2a", k: "se.inj2a" },
+      { key: "inj2b", k: "se.inj2b" }, { key: "inj3a", k: "se.inj3a" }, { key: "inj3b", k: "se.inj3b" },
+      { key: "gasVent", k: "sl.gasVent" }, { key: "nozzle", k: "sl.nozzle" }
+    ] }
+  ];
+  var STD_INSPECTION_COLS = [
+    { suffix: "Item", k: "sl.item" }, { suffix: "Spec", k: "sl.condSpec" }, { suffix: "Method", k: "sl.checkMethod" },
+    { suffix: "Cycle", k: "sl.cycle" }, { suffix: "Action", k: "sl.action" }
+  ];
+  var STD_ALL_KEYS = [];
+  STD_SECTIONS.forEach(function (s) { s.fields.forEach(function (f) { STD_ALL_KEYS.push(f.key); }); });
+  [1, 2, 3, 4].forEach(function (n) { STD_INSPECTION_COLS.forEach(function (c) { STD_ALL_KEYS.push("insp" + n + c.suffix); }); });
+  STD_ALL_KEYS.push("abnormal", "important");
+
+  function compressImageFile(file, maxDim, quality) {
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onerror = function () { reject(new Error("read")); };
+      fr.onload = function () {
+        var img = new Image();
+        img.onerror = function () { reject(new Error("image")); };
+        img.onload = function () {
+          try {
+            var w = img.naturalWidth || img.width;
+            var h = img.naturalHeight || img.height;
+            var scale = Math.min(1, maxDim / Math.max(w, h));
+            w = Math.max(1, Math.round(w * scale));
+            h = Math.max(1, Math.round(h * scale));
+            var canvas = document.createElement("canvas");
+            canvas.width = w; canvas.height = h;
+            var ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL("image/jpeg", quality));
+          } catch (e) { reject(e); }
+        };
+        img.src = String(fr.result || "");
+      };
+      fr.readAsDataURL(file);
+    });
+  }
+
+  /* Same values the print sheet shows: a saved field (even blank) wins,
+     otherwise the sheet's printed template, otherwise the item's own
+     car/name/code/rubber/C/V. Prefilling these in the editor means a plain
+     save never blanks out the sheet's template texts by accident. */
+  function initialStandardFields(item, fields) {
+    var fallbacks = {
+      car: clean(item.car), name: clean(item.name), code: item.code,
+      material: clean(item.rubber), cv: clean(item.cv), processName: "성형"
+    };
+    var out = {};
+    STD_ALL_KEYS.forEach(function (key) {
+      if (Object.prototype.hasOwnProperty.call(fields, key)) out[key] = fields[key] == null ? "" : fields[key];
+      else if (Object.prototype.hasOwnProperty.call(STD_TEMPLATE, key)) out[key] = STD_TEMPLATE[key];
+      else out[key] = fallbacks[key] != null ? fallbacks[key] : "";
+    });
+    return out;
+  }
+
+  function renderStandardEditor() {
+    var app = $("#app");
+    var id = state.editStandard.id;
+    var item = ITEM_BY_ID.get(id);
+    if (!item) {
+      app.innerHTML = '<main class="page"><button type="button" class="btn-back" data-action="std-editor-cancel">← ' + bi("ed.back") + '</button><div class="message-card" style="margin-top:12px">' + bi("ed.notFound") + '</div></main>';
+      return;
+    }
+    var std = getStandard(id);
+    var values = initialStandardFields(item, std.fields);
+    var photos = { mold: std.moldPhotoData || "", product: std.productPhotoData || "" };
+
+    var fieldHtml = function (f) {
+      var val = values[f.key] != null ? values[f.key] : "";
+      return '<label class="std-field' + (f.wide ? " wide" : "") + '"><span class="sl">' + bi(f.k) + '</span><input id="std-' + f.key + '" type="text" data-std-key="' + f.key + '" aria-label="' + attr(biText(f.k)) + '" autocomplete="off" value="' + attr(val) + '"></label>';
+    };
+
+    var html = '<main class="page"><div class="detail-top"><button type="button" class="btn-back" data-action="std-editor-cancel">← ' + bi("ed.cancel") + '</button></div>' +
+      '<section class="form-card">' +
+        '<h2>' + bi("std.title") + ' <span class="mono" style="font-size:16px">' + esc(item.code) + '</span></h2>' +
+        (clean(item.name) ? '<p class="form-sub">' + esc(clean(item.name)) + '</p>' : '') +
+        '<p class="form-sub">' + bi("se.sub") + '</p>' +
+        STD_SECTIONS.map(function (section) {
+          return '<h3 class="std-section-title">' + bi(section.tk) + '</h3><div class="std-fields">' + section.fields.map(fieldHtml).join("") + '</div>';
+        }).join("") +
+
+        '<h3 class="std-section-title">' + bi("se.secPhotos") + '</h3>' +
+        '<div class="photo-edit-grid">' +
+          '<div class="photo-edit-card" id="photo-card-mold"><h4>' + bi("se.moldPhoto") + '</h4><div id="photo-preview-mold"></div>' +
+            '<div class="photo-btns"><label class="file-label">' + bi("se.addPhoto") + '<input type="file" id="std-photo-mold" accept="image/jpeg,image/png,image/webp" aria-label="' + attr(biText("se.photoMoldAria")) + '"></label>' +
+            '<button type="button" class="btn btn-danger btn-sm" id="std-photo-remove-mold" hidden>' + bi("se.removePhoto") + '</button></div></div>' +
+          '<div class="photo-edit-card" id="photo-card-product"><h4>' + bi("se.productPhoto") + '</h4><div id="photo-preview-product"></div>' +
+            '<div class="photo-btns"><label class="file-label">' + bi("se.addPhoto") + '<input type="file" id="std-photo-product" accept="image/jpeg,image/png,image/webp" aria-label="' + attr(biText("se.photoProductAria")) + '"></label>' +
+            '<button type="button" class="btn btn-danger btn-sm" id="std-photo-remove-product" hidden>' + bi("se.removePhoto") + '</button></div></div>' +
+        '</div>' +
+        '<p class="field-error" id="photo-error" role="alert" hidden></p>' +
+
+        '<h3 class="std-section-title">' + bi("se.secInsp") + '</h3>' +
+        [1, 2, 3, 4].map(function (n) {
+          return '<div class="photo-edit-card" style="margin-top:8px"><p class="xs bold muted" style="margin:0">NO ' + n + '</p><div class="std-fields">' +
+            STD_INSPECTION_COLS.map(function (c) {
+              return fieldHtml({ key: "insp" + n + c.suffix, k: c.k, wide: c.suffix === "Item" });
+            }).join("") + '</div></div>';
+        }).join("") +
+
+        '<div class="stack" style="margin-top:14px">' +
+          '<label class="std-field"><span class="sl" style="font-size:14px;font-weight:800;color:var(--text)">' + bi("se.abnormal") + ' <span class="muted" style="font-weight:500">' + bi("se.abnormalSub") + '</span></span><textarea id="std-abnormal" data-std-key="abnormal" aria-label="' + attr(biText("se.abnormal")) + '" rows="5" class="textarea">' + esc(values.abnormal) + '</textarea></label>' +
+          '<label class="std-field"><span class="sl" style="font-size:14px;font-weight:800;color:var(--text)">' + bi("se.important") + ' <span class="muted" style="font-weight:500">' + bi("se.importantSub") + '</span></span><textarea id="std-important" data-std-key="important" aria-label="' + attr(biText("se.important")) + '" rows="4" class="textarea">' + esc(values.important) + '</textarea></label>' +
+        '</div>' +
+        '<p class="form-error-box" id="std-error" role="alert" hidden></p>' +
+        '<div class="sticky-actions"><button type="button" class="btn btn-gold" id="save-standard">' + bi("ed.save") + '</button><button type="button" class="btn btn-ghost" data-action="std-editor-cancel">' + bi("ed.cancel") + '</button></div>' +
+      '</section></main>';
+
+    app.innerHTML = html;
+
+    function renderPhoto(kind) {
+      var preview = $("#photo-preview-" + kind);
+      var removeBtn = $("#std-photo-remove-" + kind);
+      var label = biText(kind === "mold" ? "se.moldPhoto" : "se.productPhoto");
+      if (photos[kind]) {
+        preview.innerHTML = '<img src="' + attr(photos[kind]) + '" alt="' + attr(label) + '">';
+        removeBtn.hidden = false;
+      } else {
+        preview.innerHTML = '<p class="photo-none">' + bi("se.noPhoto") + '</p>';
+        removeBtn.hidden = true;
+      }
+    }
+    renderPhoto("mold"); renderPhoto("product");
+    $("#std-photo-remove-mold").addEventListener("click", function () { photos.mold = ""; renderPhoto("mold"); });
+    $("#std-photo-remove-product").addEventListener("click", function () { photos.product = ""; renderPhoto("product"); });
+
+    $$('input[type="file"][id^="std-photo-"]', app).forEach(function (input) {
+      input.addEventListener("change", function () {
+        var kind = input.id === "std-photo-mold" ? "mold" : "product";
+        var file = input.files && input.files[0];
+        var photoError = $("#photo-error");
+        photoError.hidden = true; photoError.textContent = "";
+        input.value = "";
+        if (!file) return;
+        if (["image/jpeg", "image/png", "image/webp"].indexOf(file.type) < 0) {
+          photoError.textContent = biText("se.errType");
+          photoError.hidden = false;
+          return;
+        }
+        compressImageFile(file, 1400, 0.82).then(function (dataUrl) {
+          photos[kind] = dataUrl;
+          renderPhoto(kind);
+          toast(biText("se.photoAdded"));
+        }).catch(function () {
+          photoError.textContent = biText("se.errRead");
+          photoError.hidden = false;
+        });
+      });
+    });
+
+    $("#save-standard").addEventListener("click", function () {
+      var out = {};
+      STD_ALL_KEYS.forEach(function (key) {
+        var el = document.querySelector('[data-std-key="' + key + '"]');
+        out[key] = el ? el.value : "";
+      });
+      var patch = { fields: out, moldPhotoData: photos.mold || "", productPhotoData: photos.product || "", updatedAt: new Date().toISOString() };
+      if (!lsSetJSON("std_patch:" + id, patch)) return;
+      toast(biText("ed.savedToast"));
+      state.dc.savedMsg = biText("se.saved", { code: item.code });
+      state.view = "dataCenter";
+      render();
+      window.scrollTo(0, 0);
+    });
+  }
+
+
+  /* ═══════════════════════════════════════════════════════════════
+     CHECK SHEET (체크시트) — the exact Excel sheet grid (merged cells kept)
+     ═══════════════════════════════════════════════════════════════ */
+  /* ── Auto-generated 체크시트 for items that have no separate Drive check workbook.
+     Uses only the item's own real values (standard fields / Excel-grid prefill);
+     genuinely missing values stay blank. ── */
+  function autoCheckSheet(id, machine) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return null;
+    var t = SEED.checkTemplate;
+    if (!t || !t.g) return null;
+    var g = t.g.map(function (r) { return r.slice(); });
+    var full = getItemFull(id);
+    var std = getStandard(id);
+    /* The active 71–90호기 machine — the exact same machine the 성형조건표
+       (Page 1) is built with (callers pass st.machine / the sheet selector /
+       the search machine). Passing it into standardPrefillFields keeps
+       Page 2 identical to Page 1 instead of always falling back to the
+       first recorded machine (autoCheckSheet previously passed hardcoded 0). */
+    var f = standardPrefillFields(item, std.fields, full, machine || 0);
+    var setc = function (r, c, v) {
+      while (g.length <= r) g.push([]);
+      while ((g[r] || []).length <= c) g[r].push("");
+      g[r][c] = v == null ? "" : String(v);
+    };
+    var now = new Date();
+    var ym = now.getFullYear() + "년" + (now.getMonth() + 1);
+    var car = clean(f.car) || clean(item.car);
+    var code = clean(f.code) || clean(item.code);
+    var name = clean(f.name) || clean(item.name);
+    var material = clean(f.material) || clean(item.rubber);
+    var eq = clean(f.equipment);
+    setc(0, 2, ym);
+    setc(0, 20, car);
+    setc(1, 20, code);
+    setc(2, 20, name);
+    setc(3, 20, eq);
+    /* Steering 2026-12-24 #9034: the auto sheet's 규격 cells carry the same
+       tolerance format as Page 1 (175 ± 5 ℃ / 360 ± 20 초); an explicit ±
+       or range is kept untouched by fmtTemp/fmtCure. */
+    setc(5, 3, fmtTemp(clean(f.heatUpper)));
+    setc(8, 3, fmtTemp(clean(f.heatLower)));
+    setc(11, 3, fmtCure(clean(f.cureTime)));
+    setc(14, 3, fmtPressure(clean(f.injectionPressure)));
+    setc(17, 3, material);
+    setc(20, 3, clean(f.insp6Item) || "마모리,양부족미가류, 과가류 없을것");
+    [5, 8, 11, 14, 17, 20].forEach(function (r) { setc(r, 5, "3회/일"); });
+    /* Auto sheets match the PDF's exact six inspection rows — omit the
+       template's generic rows 8/9 unless the user actually patches them. */
+    g[23] = []; g[24] = [];
+    return {
+      id: Number(id), name: "자주", grid: g, merges: (t.m || []).map(function (x) { return x.slice(); }),
+      patched: false, auto: true,
+      meta: { car: car, code: code, name: name, equipment: eq }
+    };
+  }
+
+  /* ── Page 2 월/년 (year & month) ────────────────────────────────
+     Defaults to TODAY's year and month (never a stale Excel header such
+     as 2022년 7) and can be changed from the Page 2 picker, the zoom
+     overlay toolbar and the Data Center 체크시트 form. Saved per item as
+     check_ym:<id> so it survives reloads, print and JSON backup. */
+  function currentCheckYM() {
+    var now = new Date();
+    return { y: now.getFullYear(), m: now.getMonth() + 1 };
+  }
+  function getCheckYM(id) {
+    var saved = lsGetJSON("check_ym:" + id);
+    if (saved && isFinite(Number(saved.y)) && isFinite(Number(saved.m))) {
+      var y = Math.round(Number(saved.y)), m = Math.round(Number(saved.m));
+      if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12) return { y: y, m: m };
+    }
+    return currentCheckYM();
+  }
+  function checkYMText(id) {
+    var v = getCheckYM(id);
+    return v.y + "년 " + v.m;
+  }
+  function setCheckYM(id, y, m) {
+    y = Math.round(Number(y)); m = Math.round(Number(m));
+    if (!(y >= 2000 && y <= 2100 && m >= 1 && m <= 12)) return;
+    lsSetJSON("check_ym:" + id, { y: y, m: m, updatedAt: new Date().toISOString() });
+  }
+  function checkYearOptions(sel) {
+    var out = "";
+    for (var yy = sel - 2; yy <= sel + 3; yy++) out += '<option value="' + yy + '"' + (yy === sel ? " selected" : "") + '>' + yy + '년</option>';
+    return out;
+  }
+  function checkMonthOptions(sel) {
+    var out = "";
+    for (var mm = 1; mm <= 12; mm++) out += '<option value="' + mm + '"' + (mm === sel ? " selected" : "") + '>' + mm + '월</option>';
+    return out;
+  }
+  function checkMachineOptions(sel) {
+    var out = "";
+    for (var m = 71; m <= 90; m++) out += '<option value="' + m + '"' + (Number(sel) === m ? " selected" : "") + '>' + m + '호기</option>';
+    return out;
+  }
+  /* ── Active machine (71–90호기) chosen on the check sheet ──
+     Defaults to the machine selected during search (state.detail.machine /
+     state.home.machine) — or the item's own machine — and can be changed
+     from the 71–90호기 dropdown beside YYYY년 / MM월. Saved per item as
+     check_machine:<id> so it survives reloads, print and JSON backup. */
+  function getCheckMachine(id, preferred) {
+    var item = ITEM_BY_ID.get(Number(id));
+    return resolveActiveMachine(item, preferred || 0);
+  }
+  function setCheckMachine(id, m) {
+    id = Number(id);
+    m = Math.round(Number(m));
+    if (!isFinite(id) || !isValidMachineNo(m)) return false;
+    if (!lsSetJSON("check_machine:" + id, { m: m, updatedAt: new Date().toISOString() })) return false;
+    if (state.standard && Number(state.standard.id) === id) state.standard.machine = m;
+    if (state.detail && Number(state.detail.id) === id) state.detail.machine = m;
+    return true;
+  }
+  /* Compact native <select> trio — YYYY년 / MM월 / 71–90호기 (hidden in print). */
+  function checkYMSelectHtml(id, scope, preferredMachine) {
+    var v = getCheckYM(id);
+    var sc = attr(scope);
+    var machine = getCheckMachine(id, preferredMachine || 0);
+    return '<span class="chk-ym-pill" data-chk-ym-pill="' + sc + '">' +
+      '<select class="chk-ym-sel" data-chk-ym-year="' + Number(id) + '" data-chk-ym-scope="' + sc + '" aria-label="' + attr(biText("cs.yearAria")) + '">' + checkYearOptions(v.y) + '</select>' +
+      '<select class="chk-ym-sel" data-chk-ym-month="' + Number(id) + '" data-chk-ym-scope="' + sc + '" aria-label="' + attr(biText("cs.monthAria")) + '">' + checkMonthOptions(v.m) + '</select>' +
+      '<select class="chk-ym-sel chk-machine-sel" data-chk-machine="' + Number(id) + '" data-chk-machine-scope="' + sc + '" aria-label="' + attr(biText("home.machineHead")) + '">' + checkMachineOptions(machine) + '</select>' +
+      '</span>';
+  }
+  /* Sync every Page 2 title on screen to the saved year/month. */
+  function refreshCheckYMTitles() {
+    var st = state.standard || {};
+    var id = state.view === "checkSheet" && state.checkSheet ? state.checkSheet.id : st.id;
+    if (id == null) return;
+    var txt = checkYMText(id);
+    $$(".p2-year").forEach(function (el) { el.textContent = txt; });
+  }
+  /* Re-render both sheets of the standard view (inline + overlay) after the
+     machine dropdown changed, keeping the current zoom of the overlay. */
+  function syncCheckMachineUI(id, m) {
+    id = Number(id);
+    $$("select[data-chk-machine]").forEach(function (sel) {
+      if (Number(sel.getAttribute("data-chk-machine")) === id) {
+        try { sel.value = String(m); } catch (e) {}
+      }
+    });
+    if (state.view === "standard" && Number(state.standard.id) === id) {
+      var st = state.standard;
+      st.machine = m;
+      var ctx = standardContext(st.id, st.machine || 0);
+      if (ctx) {
+        var slot = $("#print-sheet-slot");
+        if (slot) {
+          slot.innerHTML = stdSheetWrapHtml(stdPreviewInnerHtml(ctx, st), "inline");
+          state.stdZoom.inline = 1;
+          applyStdZoom("inline");
+        }
+        var check = getCheckSheet(st.id, st.machine || 0);
+        var inlineCheck = $("#chk-sheet-inline");
+        if (check && inlineCheck) {
+          inlineCheck.innerHTML = checkSheetHtml(check, { machine: st.machine || 0 });
+          fitCheckSheets();
+        }
+      }
+      if ($("#std-zoom")) {
+        var keepZoom = state.stdZoom.overlay || 1;
+        openStdZoom();
+        setStdZoom("overlay", keepZoom);
+      }
+    } else if (state.view === "checkSheet" && state.checkSheet && Number(state.checkSheet.id) === id) {
+      var ctx2 = checkContext(id, m);
+      if (ctx2) {
+        var sh = $("#chk-sheet");
+        if (sh) sh.innerHTML = ctx2.html;
+        fitCheckSheets();
+      }
+    }
+  }
+  /* Listen to every year/month/machine <select> inside root. */
+  function bindCheckYMSelects(root) {
+    if (!root || !root.querySelectorAll) return;
+    var sels = root.querySelectorAll("select[data-chk-ym-year], select[data-chk-ym-month]");
+    for (var i = 0; i < sels.length; i++) {
+      (function (sel) {
+        if (sel._chkYMBound) return;
+        sel._chkYMBound = true;
+        sel.addEventListener("change", function () {
+          var id = Number(sel.getAttribute("data-chk-ym-year") || sel.getAttribute("data-chk-ym-month"));
+          var scope = sel.getAttribute("data-chk-ym-scope") || "";
+          var pill = sel.parentNode;
+          var yEl = pill && pill.querySelector ? pill.querySelector('select[data-chk-ym-year]') : null;
+          var mEl = pill && pill.querySelector ? pill.querySelector('select[data-chk-ym-month]') : null;
+          if (!yEl || !mEl) return;
+          setCheckYM(id, yEl.value, mEl.value);
+          refreshCheckYMTitles();
+        });
+      })(sels[i]);
+    }
+    var msels = root.querySelectorAll("select[data-chk-machine]");
+    for (var j = 0; j < msels.length; j++) {
+      (function (sel) {
+        if (sel._chkMachineBound) return;
+        sel._chkMachineBound = true;
+        sel.addEventListener("change", function () {
+          var id = Number(sel.getAttribute("data-chk-machine"));
+          var m = Number(sel.value);
+          if (!setCheckMachine(id, m)) return;
+          syncCheckMachineUI(id, m);
+        });
+      })(msels[j]);
+    }
+  }
+  function getCheckSheet(id, machine) {
+    var seed = (SEED.standards || {})[String(id)] || null;
+    var base = seed && seed.check ? seed.check : null;
+    var patch = lsGetJSON("check_patch:" + id);
+    var grid = null, merges = null, sheetName = "자주", isAuto = false, meta = null;
+    if (patch && patch.grid && patch.grid.length) {
+      grid = patch.grid; merges = patch.merges || []; sheetName = patch.sheet || sheetName;
+    } else if (base) {
+      grid = base.g; merges = base.m; sheetName = base.s || sheetName;
+    } else {
+      var aut = autoCheckSheet(id, machine);
+      if (!aut) return null;
+      grid = aut.grid; merges = aut.merges; sheetName = aut.name; isAuto = true; meta = aut.meta;
+    }
+    var g = grid.map(function (r) { return Array.isArray(r) ? r.slice() : []; });
+    var m = (merges || []).map(function (x) { return x.slice(); });
+    if (patch && patch.cells) {
+      Object.keys(patch.cells).forEach(function (key) {
+        var parts = String(key).split(",");
+        var r = Number(parts[0]), c = Number(parts[1]);
+        if (!isFinite(r) || !isFinite(c) || r < 0 || c < 0) return;
+        while (g.length <= r) g.push([]);
+        while ((g[r] || []).length <= c) g[r].push("");
+        g[r][c] = patch.cells[key] == null ? "" : String(patch.cells[key]);
+      });
+    }
+    return { id: Number(id), name: sheetName, grid: g, merges: m, patched: !!(patch && patch.cells && Object.keys(patch.cells).length), auto: isAuto, meta: meta };
+  }
+
+  function checkBaseGrid(id, machine) {
+    var seed = (SEED.standards || {})[String(id)] || null;
+    var patch = lsGetJSON("check_patch:" + id);
+    if (patch && patch.grid && patch.grid.length) return patch.grid;
+    if (seed && seed.check) return seed.check.g;
+    var aut = autoCheckSheet(id, machine);
+    return aut ? aut.grid : null;
+  }
+
+  function nl2br(v) { return esc(v).replace(/\n/g, "<br>"); }
+
+  /* The editable raw-Excel grid (used by the Data Center check editor). */
+  function checkSheetRawHtml(check, opts) {
+    opts = opts || {};
+    var g = check.grid || [], merges = check.merges || [];
+    var span = {}, covered = {};
+    merges.forEach(function (m) {
+      var r = m[0], c = m[1], rs = Math.max(1, m[2] || 1), cs = Math.max(1, m[3] || 1);
+      span[r + "," + c] = [rs, cs];
+      for (var i = 0; i < rs; i++) for (var j = 0; j < cs; j++) if (i || j) covered[(r + i) + "," + (c + j)] = 1;
+    });
+    var rows = g.length, cols = 0;
+    g.forEach(function (r) { cols = Math.max(cols, (r || []).length); });
+    merges.forEach(function (m) { cols = Math.max(cols, (m[1] || 0) + (m[3] || 1)); });
+    var html = '<table class="chk-table"><tbody>';
+    for (var r = 0; r < rows; r++) {
+      html += '<tr>';
+      for (var c = 0; c < cols; c++) {
+        var k = r + "," + c;
+        if (covered[k]) continue;
+        var sp = span[k] || [1, 1];
+        var txt = (g[r] && g[r][c] != null) ? String(g[r][c]) : "";
+        var cls = "chk-td" + (r <= 4 ? " chk-top" : "") + (txt ? " chk-has" : "");
+        var attrs = sp[0] > 1 ? ' rowspan="' + sp[0] + '"' : "";
+        if (sp[1] > 1) attrs += ' colspan="' + sp[1] + '"';
+        if (opts.edit) {
+          html += '<td class="' + cls + ' chk-edit-td"' + attrs + '><textarea class="chk-in" data-chk-r="' + r + '" data-chk-c="' + c + '" rows="' + Math.min(4, Math.max(1, Math.ceil((txt.length || 1) / 14))) + '" aria-label="' + attr(biText("cs.title") + " " + (r + 1) + "-" + (c + 1)) + '">' + esc(txt) + '</textarea></td>';
+        } else {
+          html += '<td class="' + cls + '"' + attrs + '>' + (txt ? nl2br(txt) : "") + '</td>';
+        }
+      }
+      html += '</tr>';
+    }
+    html += '</tbody></table>';
+    return html;
+  }
+
+  /* Where the 설비명 value cell sits in a check grid (same lookup as
+     checkFormModel.findMeta, falling back to row 3 / column 20 — the
+     template layout). Used to tell whether the user explicitly saved a
+     check_patch override for that cell. */
+  function findEquipCellPos(grid) {
+    for (var r = 0; r < Math.min(5, grid.length); r++) {
+      var row = grid[r] || [];
+      for (var c = 0; c < row.length; c++) {
+        var t = String(row[c] == null ? "" : row[c]).replace(/\s+/g, " ").trim();
+        if (t.indexOf("설비명") < 0) continue;
+        for (var c2 = c + 1; c2 < Math.min(row.length, c + 7); c2++) {
+          var vv = String(row[c2] == null ? "" : row[c2]).replace(/\s+/g, " ").trim();
+          if (vv) return { r: r, c: c2 };
+        }
+        return { r: r, c: Math.min(c + 4, Math.max(0, (row.length || 21) - 1)) };
+      }
+    }
+    return { r: 3, c: 20 };
+  }
+
+  /* Semantic, pixel-faithful PDF Page 2 (월 공정 자주 검사 체크 시트).
+     Reads the item's real check grid (or auto-generated values) and places
+     them into the exact reference layout; extra real rows are preserved. */
+  /* Effective values actually rendered on Page 2 (체크시트): the header
+     meta, the 6 inspection blocks (with the Page 1 sync, the ± tolerance
+     formats and the official active-machine 설비명) and the exact grid
+     cell each value was read from. Both checkSheetHtml() and the Data
+     Center 체크시트 editor read this — so what the editor shows is exactly
+     what the sheet prints (never a stale raw workbook value), and an edit
+     is saved into the very cell the renderer reads back. */
+  function checkEffective(check, machine) {
+    var g = check.grid || [];
+    var cell = function (r, c) { return (g[r] && g[r][c] != null) ? String(g[r][c]).replace(/\r/g, "") : ""; };
+    var cc = function (r, c) { return cell(r, c).replace(/\s+/g, " ").trim(); };
+
+    /* Locate the 31-day header row and the first day column. */
+    var headerRow = 4, dayCol = 8, foundDay = false;
+    for (var hr = 0; hr < Math.min(g.length, 12) && !foundDay; hr++) {
+      var hrow = g[hr] || [];
+      for (var hc = 0; hc + 1 < hrow.length; hc++) {
+        if (cc(hr, hc) === "1" && cc(hr, hc + 1) === "2") { headerRow = hr; dayCol = hc; foundDay = true; break; }
+      }
+    }
+
+    var findHeaderPos = function (re, fallback, fallbackRow) {
+      for (var r = 0; r < Math.min(5, g.length); r++) {
+        var row = g[r] || [];
+        for (var c = 0; c < row.length; c++) {
+          var t = String(row[c] == null ? "" : row[c]).replace(/\s+/g, " ").trim();
+          if (!re.test(t)) continue;
+          for (var c2 = c + 1; c2 < Math.min(row.length, c + 7); c2++) {
+            var vv = String(row[c2] == null ? "" : row[c2]).replace(/\s+/g, " ").trim();
+            if (vv) return { r: r, c: c2, v: vv };
+          }
+          return { r: r, c: Math.min(c + 4, Math.max(0, (row.length || 21) - 1)), v: fallback || "" };
+        }
+      }
+      return { r: fallbackRow, c: 20, v: fallback || "" };
+    };
+    var meta = check.meta || {};
+    var carP = findHeaderPos(/차종/, meta.car || "", 0);
+    var codeP = findHeaderPos(/품번/, meta.code || "", 1);
+    var nameP = findHeaderPos(/품명/, meta.name || "", 2);
+    var equipP = findHeaderPos(/설비명/, meta.equipment || "", 3);
+    var car = carP.v, code = codeP.v, name = nameP.v, equipment = equipP.v;
+    /* Official 설비명 of the active machine (71–90호기) — exact same value
+       as Page 1. A cell the user explicitly saved in check_patch always
+       wins; so does a swaging standard's own equipment name. */
+    (function () {
+      var eqItem = ITEM_BY_ID.get(Number(check.id));
+      if (!eqItem || !isInjectionEquipContext(eqItem)) return;
+      var eqPos = findEquipCellPos(g);
+      var cp = lsGetJSON("check_patch:" + check.id);
+      var ck = eqPos.r + "," + eqPos.c;
+      var overridden = !!(cp && cp.cells && Object.prototype.hasOwnProperty.call(cp.cells, ck) &&
+        String(cp.cells[ck] == null ? "" : cp.cells[ck]).trim() !== "");
+      var m = resolveActiveMachine(eqItem, machine || 0);
+      if (m && !overridden) equipment = machineEquipDisplay(m);
+      equipP = { r: eqPos.r, c: eqPos.c, v: equipment };
+    })();
+
+    /* Month/year: TODAY's year & month by default (the old Excel header
+       2022년 7 is never shown); the Page 2 picker / overlay toolbar /
+       Data Center form can change and persist it. */
+    var ym = checkYMText(check.id);
+
+    /* Collect item blocks: each starts with a numeric NO + item label. */
+    var checkRow = -1;
+    for (var cr = headerRow + 1; cr < g.length; cr++) {
+      var crow = g[cr] || [];
+      for (var ck = 0; ck < crow.length; ck++) {
+        if (String(crow[ck] == null ? "" : crow[ck]).toUpperCase().indexOf("CHECK") >= 0) { checkRow = cr; break; }
+      }
+      if (checkRow >= 0) break;
+    }
+    var blocks = [], cur = null;
+    var endRow = checkRow >= 0 ? checkRow : g.length;
+    for (var r = headerRow + 1; r < endRow; r++) {
+      var row = g[r] || [];
+      var num = cc(r, 1), lab = String(cell(r, 2)).replace(/\s+/g, " ").trim();
+      if (/^\d+$/.test(num) && lab) {
+        cur = { num: num, label: lab, spec: cell(r, 3).trim(), specRow: cell(r, 3).trim() ? r : -1, startRow: r,
+          method: cell(r, 4).trim(), methodRow: cell(r, 4).trim() ? r : -1,
+          cycle: cell(r, 5).trim(), cycleRow: cell(r, 5).trim() ? r : -1, rows: [] };
+        blocks.push(cur);
+      }
+      if (!cur) continue;
+      if (!cur.spec && cell(r, 3).trim()) { cur.spec = cell(r, 3).trim(); cur.specRow = r; }
+      if (!cur.method && cell(r, 4).trim()) { cur.method = cell(r, 4).trim(); cur.methodRow = r; }
+      if (!cur.cycle && cell(r, 5).trim()) { cur.cycle = cell(r, 5).trim(); cur.cycleRow = r; }
+      var dvals = [];
+      for (var d = 0; d < 31; d++) dvals.push(cc(r, dayCol + d));
+      cur.rows.push({ sub: cc(r, 7), dvals: dvals });
+    }
+    var std = {}, extraBlocks = [];
+    blocks.forEach(function (b) {
+      var n = Number(b.num);
+      if (n >= 1 && n <= 6 && !std[b.num]) std[b.num] = b;
+      else extraBlocks.push(b);
+    });
+
+    var sf = (SEED.standards && SEED.standards[String(check.id)] && SEED.standards[String(check.id)].fields) || {};
+    /* 2026-12-25 #9661: Page 2 block subtitles follow ONLY the selected
+       language (i18n packs) — never hardcoded Indonesian. ko → "" (Korean
+       only), id → Indonesian, bn/en/… → that language's own wording. */
+    var p2LblSub = function (key) {
+      var s = L(key);
+      return (s && s !== K(key)) ? s : "";
+    };
+    var stdMeta = [
+      { ko: "금형온도(상열)", sub: p2LblSub("sl.upperMold"), spec: clean(sf.heatUpper), method: "계기판", cycle: "3회/일" },
+      { ko: "금형온도(하열)", sub: p2LblSub("sl.lowerMold"), spec: clean(sf.heatLower) || clean(sf.moldTempLower), method: "계기판", cycle: "3회/일" },
+      { ko: "가황시간", sub: p2LblSub("sl.cureTime"), spec: clean(sf.cureTime), method: "계기판", cycle: "3회/일" },
+      { ko: "메인압력", sub: p2LblSub("sl.injPressure"), spec: clean(sf.injectionPressure), method: "계기판", cycle: "3회/일" },
+      { ko: "고무재질", sub: p2LblSub("sl.material"), spec: clean(sf.material) || clean(sf.rubber), method: "식별표", cycle: "3회/일" },
+      { ko: "외관검사", sub: "", spec: clean(sf.insp6Item) || "마모리,양부족미가류, 과가류 없을것", method: "육  안", cycle: "3회/일" }
+    ];
+    /* Page 1 ↔ Page 2 consistency (active 71–90호기 machine): the 5 spec
+       rows — 금형온도(상열), 금형온도(하열), 가황시간, 메인압력, 고무재질 —
+       show the exact same values as the 성형조건표 (Page 1) prefill for the
+       selected machine. Only fields Page 1 actually has a value for are
+       synced (a Page 1 blank never erases real workbook check data), and a
+       spec cell the user explicitly saved in check_patch always wins. */
+    var syncedSpec = (function () {
+      var eqItem = ITEM_BY_ID.get(Number(check.id));
+      if (!eqItem) return null;
+      var sstd = getStandard(check.id);
+      var sfull = getItemFull(check.id);
+      var pf = standardPrefillFields(eqItem, sstd.fields, sfull, machine || 0);
+      var mat = Object.prototype.hasOwnProperty.call(pf, "material")
+        ? String(pf.material == null ? "" : pf.material).trim()
+        : String(eqItem.rubber || "").trim();
+      return [clean(pf.heatUpper), clean(pf.heatLower), clean(pf.cureTime), clean(pf.injectionPressure), mat];
+    })();
+    var cpCells = (function () {
+      var cp = lsGetJSON("check_patch:" + check.id);
+      return (cp && cp.cells && typeof cp.cells === "object") ? cp.cells : {};
+    })();
+    /* Prefer the exact real values written in the workbook's check grid. */
+    var stdBlocks = [];
+    for (var n = 1; n <= 6; n++) {
+      var b = std[n] || null, m = stdMeta[n - 1];
+      var rows = [];
+      if (b) {
+        var subs = ["초", "중", "종"];
+        for (var i = 0; i < 3; i++) {
+          var br = b.rows[i] || b.rows[b.rows.length - 1] || { dvals: [] };
+          rows.push({ sub: subs[i], dvals: br.dvals || [] });
+        }
+      } else {
+        rows = [{ sub: "초", dvals: [] }, { sub: "중", dvals: [] }, { sub: "종", dvals: [] }];
+      }
+      var specVal = (b && b.spec) || m.spec || "";
+      /* A 규격 cell the user explicitly saved in check_patch always wins —
+         it is neither synced from Page 1 nor tolerance-formatted. */
+      var specPatched = false;
+      if (b) {
+        var pr0 = b.startRow != null ? b.startRow : 0;
+        var pr1 = pr0 + Math.max(0, (b.rows ? b.rows.length : 1) - 1);
+        for (var pr = pr0; pr <= pr1 && !specPatched; pr++) {
+          if (Object.prototype.hasOwnProperty.call(cpCells, pr + ",3")) specPatched = true;
+        }
+        if (b.specRow >= 0 && Object.prototype.hasOwnProperty.call(cpCells, b.specRow + ",3")) specPatched = true;
+      }
+      if (syncedSpec && n <= 5) {
+        var syncVal = syncedSpec[n - 1];
+        /* Steering 2026-12-24 #9034: an explicit workbook tolerance
+           ("± 3", "± 10", "± 30") or range in the three tolerance rows
+           stays exactly as written — Page 1's bare value never replaces
+           it and no default ± is added on top. */
+        var wbExplicit = n <= 3 && !check.auto && hasExplicitTolerance(b && b.spec);
+        if (syncVal && !specPatched && !wbExplicit) specVal = syncVal;
+      }
+      /* Steering 2026-12-24 #9034 (IMG_8132 V2330940: "+- 5 kno nai"):
+         Page 2 규격 shows the same tolerance format as Page 1 —
+         금형온도(상열/하열) → "175 ± 5 ℃", 가황시간 → "360 ± 20 초",
+         메인압력 → "160 kgf/cm² 이상" (#9072) — whenever the value is a
+         bare number (optionally with its unit); explicit custom text is
+         left as written by fmtTemp/fmtCure/fmtPressure. */
+      if (!specPatched) {
+        if (n <= 2) specVal = fmtTemp(specVal);
+        else if (n === 3) specVal = fmtCure(specVal);
+        else if (n === 4) specVal = fmtPressure(specVal);
+      }
+      var baseRow = b ? b.startRow : (5 + (n - 1) * 3);
+      var specR = (b && b.specRow >= 0) ? b.specRow : baseRow;
+      var methodR = (b && b.methodRow >= 0) ? b.methodRow : baseRow;
+      var cycleR = (b && b.cycleRow >= 0) ? b.cycleRow : baseRow;
+      stdBlocks.push({
+        num: String(n), ko: m.ko, sub: m.sub,
+        spec: specVal,
+        method: (b && b.method) || m.method,
+        cycle: (b && b.cycle) || m.cycle,
+        cells: { spec: { r: specR, c: 3 }, method: { r: methodR, c: 4 }, cycle: { r: cycleR, c: 5 } },
+        rows: rows
+      });
+    }
+    return {
+      headerRow: headerRow, dayCol: dayCol, checkRow: checkRow,
+      car: car, code: code, name: name, equipment: equipment, ym: ym,
+      pos: { car: carP, code: codeP, name: nameP, equip: equipP },
+      blocks: stdBlocks, std: std, extraBlocks: extraBlocks
+    };
+  }
+
+  function checkSheetHtml(check, opts) {
+    opts = opts || {};
+    if (opts.edit) return checkSheetRawHtml(check, opts);
+    var g = check.grid || [];
+    var cell = function (r, c) { return (g[r] && g[r][c] != null) ? String(g[r][c]).replace(/\r/g, "") : ""; };
+    var cc = function (r, c) { return cell(r, c).replace(/\s+/g, " ").trim(); };
+    var eff = checkEffective(check, opts && opts.machine ? opts.machine : 0);
+    var headerRow = eff.headerRow, dayCol = eff.dayCol, checkRow = eff.checkRow;
+    var car = eff.car, code = eff.code, name = eff.name, equipment = eff.equipment;
+    var ym = eff.ym;
+    var stdBlocks = eff.blocks;
+
+    /* Steering 2026-12-24 #8536: the rendered Page 2 follows the reference
+       PDF layout exactly - ONLY the 6 main rows (1-6, each with 초/중/종).
+       Rows after 1..6 (run-in-rubber, hardness, DIM'S, etc.) stay untouched in
+       seed.js / the grid data, but are not drawn on the check sheet. */
+    var totalSub = 18;
+    var subPct = (80.38 / totalSub);
+    /* Explicit px row heights inside the fixed 473.24px #p2-main table of
+       the 1122×794 canvas: never container units and never percentage
+       heights on <tr>/<td> (iOS WKWebView mis-resolves those and the rows
+       stretch away from the page). */
+    var P2_MAIN_H = 473.24;
+    var p2RowH = function (pct) { return (pct / 100 * P2_MAIN_H).toFixed(2) + "px"; };
+    var dayHead = "";
+    for (var dd = 1; dd <= 31; dd++) dayHead += "<td>" + dd + "</td>";
+
+    var h = '<div class="p2-frame">';
+    /* 2026-12-25 #9661 (IMG_8150): Page 2 fixed labels take their subtitle
+       ONLY from the selected language's i18n pack (ko → pure Korean). */
+    var p2Sub = function (key) {
+      var s = L(key);
+      return (s && s !== K(key)) ? s : "";
+    };
+    var p2InfoLabel = function (ko, key) {
+      var sub = p2Sub(key);
+      return esc(ko) + (sub ? '<span class="p2-ksub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : '');
+    };
+    /* Header: title · legend · info · approval */
+    h += '<div class="p2-titlebox"><div class="p2-titleline"><span class="p2-year">' + esc(ym) + '</span><span class="p2-title">월 공정 자주 검사 체크 시트</span></div>' +
+      (p2Sub("cs.title") ? '<div class="p2-subtitle" lang="' + attr(uiLang) + '" dir="auto">' + esc(p2Sub("cs.title")) + '</div>' : '') + '</div>';
+    h += '<div class="p2-legend-strip"><span>범</span><span>례</span></div>';
+    h += '<table class="p2-legend"><colgroup><col style="width:30%"><col style="width:70%"></colgroup><tbody>' +
+      '<tr><td>구분</td><td>시작시간</td></tr>' +
+      '<tr><td>초품</td><td>08:20~</td></tr>' +
+      '<tr><td>중품</td><td>13:20~</td></tr>' +
+      '<tr><td>종품</td><td>19:20~</td></tr></tbody></table>';
+    h += '<table class="p2-info"><colgroup><col style="width:32.8%"><col style="width:67.2%"></colgroup><tbody>' +
+      '<tr><td class="k">' + p2InfoLabel("차종", "sl.car") + '</td><td class="v">' + esc(car) + '</td></tr>' +
+      '<tr><td class="k">' + p2InfoLabel("품번", "sl.code") + '</td><td class="v">' + esc(code) + '</td></tr>' +
+      '<tr><td class="k">' + p2InfoLabel("품명", "sl.name") + '</td><td class="v">' + esc(name) + '</td></tr>' +
+      '<tr><td class="k">' + p2InfoLabel("설비명", "sl.equipment") + '</td><td class="v">' + esc(equipment) + '</td></tr></tbody></table>';
+    h += '<table class="p2-sign"><colgroup><col style="width:33.33%"><col style="width:33.33%"><col style="width:33.34%"></colgroup><tbody>' +
+      '<tr><td>담당</td><td>검토</td><td>승인</td></tr><tr><td></td><td></td><td></td></tr></tbody></table>';
+
+    /* Main 31-day grid */
+    h += '<table class="chk-table" id="p2-main"><colgroup>' +
+      '<col style="width:1.897%"><col style="width:2.033%"><col style="width:7.763%"><col style="width:10.858%">' +
+      '<col style="width:4.436%"><col style="width:5.347%"><col style="width:2.095%">';
+    for (var dc = 0; dc < 31; dc++) h += '<col style="width:2.111%">';
+    h += '</colgroup><tbody>';
+    h += '<tr class="p2-thead" style="height:' + p2RowH(6.47) + '"><td colspan="2">구분</td><td>점검항목</td><td>규 격</td><td>점검방법</td><td>점검주기</td><td></td>' + dayHead + '</tr>';
+
+    var dayCells = function (vals) {
+      var out = "";
+      for (var d = 0; d < 31; d++) {
+        var dv = vals[d] || "";
+        var flat = String(dv).replace(/\r/g, "").replace(/\n/g, " ").replace(/\s+/g, " ").trim();
+        var longDay = flat.length > 5;
+        out += '<td' + (longDay ? ' class="p2-day-long" title="' + attr(flat) + '"' : '') + '>' +
+          (longDay ? '<span class="p2-day-clip">' + esc(flat) + '</span>' : esc(flat)) + '</td>';
+      }
+      return out;
+    };
+    var addGroup = function (label, blocksToRender) {
+      var total = 0;
+      blocksToRender.forEach(function (b) { total += b.rows.length; });
+      var first = true;
+      blocksToRender.forEach(function (b) {
+        var isStd = !!b.sub;
+        b.rows.forEach(function (rr, idx) {
+          var tr = '<tr class="p2-r" style="height:' + p2RowH(subPct) + '">';
+          if (first) tr += '<td rowspan="' + total + '" class="p2-group">' + vStack(label) + '</td>';
+          first = false;
+          if (idx === 0) {
+            tr += '<td rowspan="' + b.rows.length + '" class="p2-no">' + esc(b.num) + '</td>';
+            if (isStd) tr += '<td rowspan="' + b.rows.length + '" class="p2-item"><span class="p2-ko">' + esc(b.ko) + '</span>' + (b.sub ? '<span class="p2-ensub" lang="' + attr(uiLang) + '" dir="auto">' + esc(b.sub) + '</span>' : '') + '</td>';
+            else tr += '<td rowspan="' + b.rows.length + '" class="p2-item"><span class="p2-ko">' + esc(b.label) + '</span></td>';
+            tr += '<td rowspan="' + b.rows.length + '" class="p2-spec">' + esc(b.spec || "") + '</td>';
+            tr += '<td rowspan="' + b.rows.length + '" class="p2-method">' + esc(b.method || "") + '</td>';
+            tr += '<td rowspan="' + b.rows.length + '" class="p2-cycle">' + esc(b.cycle || "") + '</td>';
+          }
+          tr += '<td class="p2-sub">' + esc(rr.sub || "") + '</td>' + dayCells(rr.dvals || []) + '</tr>';
+          h += tr;
+        });
+      });
+    };
+    addGroup("조건관리", stdBlocks.slice(0, 4));
+    addGroup("자주검사", stdBlocks.slice(4, 6));
+
+    /* CHECK 기호 + 점검자/관리자 */
+    var noteRaw = "";
+    if (checkRow >= 0) {
+      noteRaw = cell(checkRow, 3);
+      if (!noteRaw.trim()) {
+        var nrow = g[checkRow] || [];
+        for (var nc = 0; nc < nrow.length; nc++) {
+          var nv = String(nrow[nc] == null ? "" : nrow[nc]);
+          if (nv.indexOf("양") >= 0 && nv.indexOf("호") >= 0) { noteRaw = nv; break; }
+        }
+      }
+    }
+    if (!noteRaw.trim()) noteRaw = "양  호 : ○\n불  량 : X\n칫  수 : 숫자기록";
+    var inspectorVals = [];
+    var mgrVals = [];
+    if (checkRow >= 0) {
+      for (var idc = 0; idc < 31; idc++) inspectorVals.push(cc(checkRow, dayCol + idc));
+      var mrow = g[checkRow + 1] || [];
+      for (var mdc = 0; mdc < 31; mdc++) mgrVals.push(cc(checkRow + 1, dayCol + mdc));
+    }
+    h += '<tr class="p2-check1" style="height:' + p2RowH(4.85) + '"><td colspan="3" rowspan="2" class="p2-check-label">CHECK 기호</td>' +
+      '<td rowspan="2" class="p2-check-note">' + nl2br(noteRaw.trim()) + '</td>' +
+      '<td rowspan="2" class="p2-check-hwrap">' + vStack("확인") + '</td>' +
+      '<td class="p2-check-who">점검자</td><td></td>' + dayCells(inspectorVals) + '</tr>';
+    var mgrGroup = function (a, b) {
+      var vals = [];
+      for (var k = a; k <= b; k++) if (mgrVals[k]) vals.push(mgrVals[k]);
+      return vals.join(" ");
+    };
+    h += '<tr class="p2-check2" style="height:' + p2RowH(8.30) + '"><td class="p2-check-who">관리자</td>' +
+      '<td colspan="8">' + esc(mgrGroup(0, 6)) + '</td><td colspan="7">' + esc(mgrGroup(7, 13)) + '</td>' +
+      '<td colspan="7">' + esc(mgrGroup(14, 20)) + '</td><td colspan="7">' + esc(mgrGroup(21, 27)) + '</td>' +
+      '<td colspan="3">' + esc(mgrGroup(28, 30)) + '</td></tr>';
+    h += '</tbody></table>';
+
+    /* Bottom: rules + problem/action table; footer */
+    h += '<div class="p2-bottom"><div class="p2-rules">' +
+      '<p>1.점검주기는 초,중,종품에 따라 실시한다.</p>' +
+      '<p>2.작업자는 검사대상제품을 검사대기BOX에 보관검서토록한다</p>' +
+      '<p>3.문제발생시 담당에게 필히 연락하고 조치 결과는 문제점조치사항란에 기록관리한다.</p>' +
+      '<p>4.작업자는 검사항목에 준하여 검사을 하고 흑색볼펜으로 싸인한다</p>' +
+      '<p>5.공정순회담당자는 매일2회 항목에 준하여 검사유,무를 점검하여야 하며 관리자는 주간단위로 점검 확인한다.</p>' +
+      '</div><table class="p2-issues"><colgroup><col style="width:4.5%"><col style="width:28.6%"><col style="width:47.5%"><col style="width:19.4%"></colgroup><tbody>' +
+      '<tr class="p2-issue-head"><td>NO</td><td>문제점</td><td>조치 사항</td><td>조치 일자</td></tr>' +
+      '<tr><td></td><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td><td></td></tr>' +
+      '<tr><td></td><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td><td></td></tr>' +
+      '</tbody></table></div>';
+    h += '<div class="p2-footer">신성산업㈜</div>';
+    h += '</div>';
+    return h;
+  }
+
+  function checkContext(id, machine) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return null;
+    var m = getCheckMachine(id, machine || 0);
+    var check = getCheckSheet(id, m);
+    if (!check) return null;
+    return { item: item, check: check, html: checkSheetHtml(check, { machine: m }) };
+  }
+
+  var CHK_ZOOM_MIN = 0.5, CHK_ZOOM_MAX = 3;
+  /* Every 체크시트 (Page 2 / standalone) is the SAME fixed 1122×794 px A4
+     landscape canvas as Page 1. It is only uniformly scaled with CSS
+     transform: scale(...) into a stage box sized to width × zoom, so rows
+     and cells keep the exact 297:210 A4 proportion at every zoom level. */
+  function applyChkScale(frame) {
+    if (!frame || !frame.querySelector) return;
+    var stage = frame.querySelector(".chk-stage");
+    var sheet = frame.querySelector(".chk-sheet");
+    if (!stage || !sheet || !stage.style || !sheet.style) return;
+    var zoom = 1;
+    if (sheet.style.getPropertyValue) zoom = Number(sheet.style.getPropertyValue("--chk-zoom")) || 1;
+    zoom = Math.max(CHK_ZOOM_MIN, Math.min(CHK_ZOOM_MAX, zoom));
+    var vw = Number(frame.clientWidth) || 0;
+    /* Width-fit: the A4 sheet is always exactly as wide as the available
+       box, and zoom multiplies on top of that. */
+    var fit = vw > 0 ? vw / A4_CANVAS_W : 1;
+    var s = fit * zoom;
+    sheet.style.transform = "scale(" + s.toFixed(5) + ")";
+    stage.style.width = (A4_CANVAS_W * s).toFixed(2) + "px";
+    stage.style.height = (A4_CANVAS_H * s).toFixed(2) + "px";
+  }
+  function fitCheckSheets() {
+    $$(".chk-scroll").forEach(function (frame) { applyChkScale(frame); });
+  }
+  function setChkZoom(v) {
+    var n = Number(v);
+    if (!isFinite(n) || n <= 0) n = 1;
+    state.chkZoom = Math.max(CHK_ZOOM_MIN, Math.min(CHK_ZOOM_MAX, Math.round(n * 100) / 100));
+    var sh = $("#chk-sheet"), pct = $("#chk-zoom-pct");
+    if (sh && sh.style && sh.style.setProperty) sh.style.setProperty("--chk-zoom", String(state.chkZoom));
+    if (pct) pct.textContent = Math.round(state.chkZoom * 100) + "%";
+    fitCheckSheets();
+  }
+
+  function renderCheckSheet() {
+    var app = $("#app");
+    var st = state.checkSheet;
+    var ctx = checkContext(st.id);
+    if (!ctx) {
+      app.innerHTML = '<main class="page"><button type="button" class="btn-back" data-action="home">← ' + bi("detail.backNew") + '</button><div class="message-card" style="margin-top:12px">' + bi("cs.noSheet") + '</div></main>';
+      return;
+    }
+    var scale = Number(state.chkZoom) || 1;
+    app.innerHTML = '<main class="page">' +
+      '<div class="std-page-top"><button type="button" class="btn-back" data-action="chk-back">← ' + bi("std.backDetail") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+      '<section class="std-card">' +
+        '<div class="std-head"><div class="std-icon-tile">' + DOC_ICON_SVG + '</div><div class="std-head-main"><h2>' + bi("cs.title") + '</h2>' +
+          '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
+        '<div class="std-actions no-print"><span class="hint">' + bi("std.printHint") + '</span>' +
+          '<div class="chk-zoom-bar no-print" role="group" aria-label="' + attr(biText("std.zoomAria")) + '">' +
+            '<button type="button" class="chk-zbtn" data-chk-zoom="out" aria-label="' + attr(biText("std.zoomOut")) + '">−</button>' +
+            '<span class="chk-zpct" id="chk-zoom-pct">' + Math.round(scale * 100) + '%</span>' +
+            '<button type="button" class="chk-zbtn" data-chk-zoom="in" aria-label="' + attr(biText("std.zoomIn")) + '">+</button>' +
+            '<button type="button" class="chk-zbtn chk-zbtn-reset" data-chk-zoom="reset" aria-label="' + attr(biText("std.zoomReset")) + '">1:1</button>' +
+          '</div>' +
+          '<button type="button" class="std-print-btn" data-action="std-print" aria-label="' + attr(biText("std.printAria")) + '" title="' + attr(K("std.print")) + '"><span class="printer-tile">' + PRINTER_ICON_SVG + '</span><span class="txt">' + bi("std.print") + '</span></button>' +
+        '</div>' +
+        '<div class="chk-ym-bar no-print" role="group" aria-label="' + attr(biText("cs.ymTitle")) + '">' +
+          '<span class="chk-ym-bar-label">' + bi("cs.ymTitle") + '</span>' + checkYMSelectHtml(st.id, "view") +
+        '</div>' +
+        '<div class="print-sheet chk-print" id="print-sheet" tabindex="0" aria-label="' + attr(biText("cs.title")) + '"><div class="chk-scroll" id="chk-scroll">' +
+          '<div class="chk-stage" id="chk-stage"><div class="chk-sheet" id="chk-sheet" style="--chk-zoom:' + scale + '">' + ctx.html + '</div></div>' +
+        '</div></div>' +
+        '<p class="std-note no-print">' + bi("std.note") + '</p>' +
+      '</section></main>';
+    fitCheckSheets();
+    bindCheckYMSelects(app);
+  }
+
+  /* Effective 체크시트 model — exactly what Page 2 prints for this item on
+     its active machine (원본 그리드 → Page 1 동기화 → ±5℃/±20초/kgf/cm² 이상
+     → 공식 설비명), with the grid cell each value lives in so an edit is
+     saved where checkSheetHtml reads it back. */
+  function effectiveCheckModel(id, machine) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return null;
+    var m = getCheckMachine(id, machine || 0);
+    var check = getCheckSheet(id, m);
+    if (!check) return null;
+    var eff = checkEffective(check, m);
+    var meta = [
+      { key: "car", labelKey: "cs.fCar", r: eff.pos.car.r, c: eff.pos.car.c, v: eff.car },
+      { key: "code", labelKey: "cs.fCode", r: eff.pos.code.r, c: eff.pos.code.c, v: eff.code, mono: true },
+      { key: "name", labelKey: "cs.fName", r: eff.pos.name.r, c: eff.pos.name.c, v: eff.name },
+      { key: "equip", labelKey: "cs.fEquip", r: eff.pos.equip.r, c: eff.pos.equip.c, v: eff.equipment }
+    ];
+    var items = eff.blocks.map(function (b) {
+      return {
+        num: b.num, ko: b.ko, sub: b.sub,
+        spec: b.spec, specR: b.cells.spec.r, specC: b.cells.spec.c,
+        method: b.method, methodR: b.cells.method.r, methodC: b.cells.method.c,
+        cycle: b.cycle, cycleR: b.cells.cycle.r, cycleC: b.cells.cycle.c
+      };
+    });
+    return { id: Number(id), machine: m, check: check, ym: getCheckYM(id), meta: meta, items: items };
+  }
+
+  function checkDraftFromModel(model) {
+    var init = {};
+    var put = function (r, c, v) { init[r + "," + c] = String(v == null ? "" : v); };
+    model.meta.forEach(function (f) { put(f.r, f.c, f.v); });
+    model.items.forEach(function (it) {
+      put(it.specR, it.specC, it.spec);
+      put(it.methodR, it.methodC, it.method);
+      put(it.cycleR, it.cycleC, it.cycle);
+    });
+    return {
+      model: model, init: init, pending: {},
+      ym: { y: model.ym.y, m: model.ym.m },
+      ym0: { y: model.ym.y, m: model.ym.m },
+      machine0: model.machine, dirty: false
+    };
+  }
+
+  function checkFormFieldsHtml(model) {
+    var metaHtml = model.meta.map(function (f) {
+      return checkFormFieldHtml({ r: f.r, c: f.c, v: f.v }, f.labelKey, null, f.mono ? "mono-input" : "");
+    }).join("");
+    var cardsHtml = model.items.map(function (it) {
+      return '<div class="chk-item-card">' +
+        '<div class="chk-item-head"><span class="chk-item-no">' + esc(it.num) + '</span>' +
+          '<span class="chk-item-name">' + esc(it.ko) + (it.sub ? '<span class="chk-item-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(it.sub) + '</span>' : '') + '</span></div>' +
+        '<div class="chk-item-fields">' +
+          checkFormFieldHtml({ r: it.specR, c: it.specC, v: it.spec }, "cs.fSpec", it.ko + " " + biText("cs.fSpec"), "chk-form-spec") +
+          checkFormFieldHtml({ r: it.methodR, c: it.methodC, v: it.method }, "cs.fMethod", it.ko + " " + biText("cs.fMethod")) +
+          checkFormFieldHtml({ r: it.cycleR, c: it.cycleC, v: it.cycle }, "cs.fCycle", it.ko + " " + biText("cs.fCycle")) +
+        '</div></div>';
+    }).join("");
+    return { metaHtml: metaHtml, cardsHtml: cardsHtml };
+  }
+
+  function resetCheckEdits(id) {
+    lsRemove("check_ym:" + id);
+    lsRemove("check_machine:" + id);
+    var patch = lsGetJSON("check_patch:" + id);
+    if (patch && patch.grid) {
+      patch.cells = {};
+      patch.updatedAt = new Date().toISOString();
+      lsSetJSON("check_patch:" + id, patch);
+    } else {
+      lsRemove("check_patch:" + id);
+    }
+    if (state.view === "editItem") {
+      state.editItem.draft = null;
+      state.editItem.tab = "p2";
+      state.editItem.savedMsg = false;
+    }
+    toast(biText("cs.resetDone"));
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  function saveCheckEdits() {
+    var id = state.editCheck.id;
+    var item = ITEM_BY_ID.get(id);
+    var cd = state.editCheck.draft;
+    if (!item || !cd) return;
+    var cells = {};
+    $$(".chk-in").forEach(function (el) {
+      var r = el.getAttribute("data-chk-r"), c = el.getAttribute("data-chk-c");
+      if (r == null || c == null) return;
+      var key = r + "," + c;
+      var v = el.value == null ? "" : String(el.value);
+      var base = cd.init[key] === undefined ? "" : cd.init[key];
+      if (v !== base) cells[key] = v;
+    });
+    var fyEl = $("#chk-f-year"), fmEl = $("#chk-f-month");
+    if (fyEl && fmEl) setCheckYM(id, fyEl.value, fmEl.value);
+    var patch = lsGetJSON("check_patch:" + id) || {};
+    patch.cells = Object.assign({}, (patch.cells && typeof patch.cells === "object") ? patch.cells : {}, cells);
+    patch.updatedAt = new Date().toISOString();
+    if (!lsSetJSON("check_patch:" + id, patch)) return;
+    toast(biText("ed.savedToast"));
+    state.dc.savedMsg = biText("cs.saved", { code: item.code });
+    state.dc.pane = "items";
+    state.dc.side = "standard";
+    state.dc.query = "";
+    state.view = "dataCenter";
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  /* One clean labeled field inside the 체크시트 form (multi-line values get
+     a small textarea so newlines survive round-trip). */
+  function checkFormFieldHtml(f, labelKey, ariaText, cls) {
+    var val = String(f.v == null ? "" : f.v);
+    var multi = val.indexOf("\n") >= 0;
+    var common = ' class="chk-in chk-form-in' + (cls ? " " + cls : "") + '" data-chk-r="' + f.r + '" data-chk-c="' + f.c + '" aria-label="' + attr(ariaText || biText(labelKey)) + '"';
+    var control = multi
+      ? '<textarea' + common + ' rows="2" autocomplete="off" spellcheck="false">' + esc(val) + '</textarea>'
+      : '<input' + common + ' type="text" autocomplete="off" spellcheck="false" value="' + attr(val) + '">';
+    return '<label class="field chk-form-field"><span class="flabel">' + bi(labelKey) + '</span>' + control + '</label>';
+  }
+
+  function renderCheckEditor() {
+    var app = $("#app");
+    var id = state.editCheck.id;
+    var item = ITEM_BY_ID.get(id);
+    var model = item ? effectiveCheckModel(id, 0) : null;
+    if (!item || !model) {
+      app.innerHTML = '<main class="page"><button type="button" class="btn-back" data-action="chk-edit-back">← ' + bi("ed.back") + '</button><div class="message-card" style="margin-top:12px">' + bi("cs.noSheet") + '</div></main>';
+      return;
+    }
+    var cd = checkDraftFromModel(model);
+    state.editCheck.draft = cd;
+    var f = checkFormFieldsHtml(model);
+    var ym = model.ym;
+    app.innerHTML = '<main class="page">' +
+      '<div class="detail-top"><button type="button" class="btn-back" data-action="chk-edit-back">← ' + bi("ed.cancel") + '</button></div>' +
+      '<section class="form-card chk-edit-card chk-form">' +
+        '<h2>' + bi("cs.title") + ' <span class="mono" style="font-size:16px">' + esc(item.code) + '</span></h2>' +
+        (clean(item.name) ? '<p class="form-sub">' + esc(clean(item.name)) + '</p>' : '') +
+        '<p class="form-sub">' + bi("cs.editSub") + '</p>' +
+        '<p class="form-hint">' + bi("cs.effectiveNote") + '</p>' +
+
+        '<div class="chk-form-section">' +
+          '<h3 class="chk-form-h">' + bi("cs.formMeta") + '</h3>' +
+          '<div class="chk-form-grid">' +
+            '<div class="field chk-form-field chk-form-ym"><span class="flabel">' + bi("cs.ymTitle") + '</span>' +
+              '<span class="chk-ym-pill">' +
+                '<select id="chk-f-year" class="chk-ym-sel" aria-label="' + attr(biText("cs.yearAria")) + '">' + checkYearOptions(ym.y) + '</select>' +
+                '<select id="chk-f-month" class="chk-ym-sel" aria-label="' + attr(biText("cs.monthAria")) + '">' + checkMonthOptions(ym.m) + '</select>' +
+              '</span></div>' +
+            f.metaHtml +
+          '</div>' +
+        '</div>' +
+
+        '<div class="chk-form-section">' +
+          '<h3 class="chk-form-h">' + bi("cs.formItems") + '</h3>' +
+          '<div class="chk-item-list">' + f.cardsHtml + '</div>' +
+        '</div>' +
+
+        '<details class="chk-raw-details">' +
+          '<summary>' + bi("cs.rawGrid") + '</summary>' +
+          '<div class="chk-edit-scroll" id="chk-edit-scroll">' + checkSheetRawHtml(model.check, {}) + '</div>' +
+        '</details>' +
+
+        '<p class="form-error-box" id="chk-error" role="alert" hidden></p>' +
+        '<div class="sticky-actions">' +
+          '<button type="button" class="btn btn-gold" id="chk-save">' + bi("ed.save") + '</button>' +
+          '<button type="button" class="btn btn-ghost" data-action="chk-reset">' + bi("cs.reset") + '</button>' +
+          '<button type="button" class="btn btn-ghost" data-action="chk-edit-back">' + bi("ed.cancel") + '</button>' +
+        '</div>' +
+      '</section>' +
+      (item.isUserAdded ? '<div class="delete-zone"><button type="button" class="btn btn-danger" id="chk-delete-ask" data-action="chk-delete-ask">' + bi("ed.deleteAsk") + '</button>' +
+        '<div id="chk-delete-confirm" hidden><p class="inline-confirm">' + bi("ed.deleteConfirm") + '</p>' +
+        '<div class="row-wrap"><button type="button" class="btn btn-danger" data-action="chk-delete-yes">' + bi("ed.deleteYes") + '</button><button type="button" class="btn btn-ghost" data-action="chk-delete-cancel">' + bi("ed.cancel") + '</button></div></div></div>' : '') +
+      '</main>';
+    var saveBtn = $("#chk-save");
+    if (saveBtn) saveBtn.addEventListener("click", saveCheckEdits);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     NEW CUSTOM ITEM (+ 신규 품목 추가) — auto 작업표준서 + 체크시트
+     ═══════════════════════════════════════════════════════════════ */
+  var CUSTOM_COND_FIELDS = [
+    { key: "heatUpper", k: "ni.heatUpper" }, { key: "heatLower", k: "ni.heatLower" },
+    { key: "moldTempUpper", k: "ni.moldTempUpper" }, { key: "moldTempLower", k: "ni.moldTempLower" },
+    { key: "chamberTemp", k: "sl.chamberTemp" }, { key: "sprueTemp", k: "sl.sprueTemp" },
+    { key: "nozzle", k: "sl.nozzle" }, { key: "cureTime", k: "sl.cureTime" },
+    { key: "injectionPressure", k: "sl.injPressure" },
+    { key: "chargeTime", k: "sl.chargeTime" }, { key: "injectionTime", k: "sl.injTime" },
+    { key: "meterTotal", k: "sl.meterTotal" }, { key: "moldOpenTime", k: "sl.moldOpenTime" }
+  ];
+
+  function buildCustomCheckPatch(item, cond, nowIso) {
+    var t = SEED.checkTemplate;
+    if (!t || !t.g) return null;
+    var g = t.g.map(function (r) { return r.slice(); });
+    var merges = (t.m || []).map(function (x) { return x.slice(); });
+    var setc = function (r, c, v) {
+      while (g.length <= r) g.push([]);
+      while ((g[r] || []).length <= c) g[r].push("");
+      g[r][c] = v == null ? "" : String(v);
+    };
+    var equip = "INJ (" + (item.machineRange || []).join(", ") + "호기)";
+    setc(0, 20, cond.car || "");
+    setc(1, 20, item.code);
+    setc(2, 20, item.name);
+    setc(3, 20, equip);
+    setc(5, 3, cond.heatUpper || "");
+    setc(8, 3, cond.heatLower || "");
+    setc(11, 3, cond.cureTime || "");
+    setc(14, 3, cond.injectionPressure || "");
+    setc(17, 3, cond.material || "");
+    return { sheet: t.s || "자주", grid: g, merges: merges, cells: {}, updatedAt: nowIso };
+  }
+
+  /* 8 main visible condition fields → 2 columns × 4 rows on a phone. The
+     remaining 5 (injectionPressure, chargeTime, injectionTime, meterTotal,
+     moldOpenTime) fall automatically into the <details> 추가 조건 (펼치기). */
+  var NC_MAIN_COND = [
+    { key: "heatUpper", k: "ni.heatUpper", unit: "℃" },
+    { key: "heatLower", k: "ni.heatLower", unit: "℃" },
+    { key: "moldTempUpper", k: "ni.moldTempUpper", unit: "℃" },
+    { key: "moldTempLower", k: "ni.moldTempLower", unit: "℃" },
+    { key: "chamberTemp", k: "sl.chamberTemp", unit: "℃" },
+    { key: "sprueTemp", k: "sl.sprueTemp", unit: "℃" },
+    { key: "nozzle", k: "sl.nozzle", unit: "Φ" },
+    { key: "cureTime", k: "sl.cureTime", unit: "초" }
+  ];
+  var NC_MAIN_KEYS = {};
+  NC_MAIN_COND.forEach(function (f) { NC_MAIN_KEYS[f.key] = true; });
+
+  function renderNewCustomItem() {
+    var app = $("#app");
+    var nc = state.newCustom;
+    if (!nc || !nc.machines) state.newCustom = { machines: [], photo: "", moldPhoto: "" };
+    nc = state.newCustom;
+    var tabsHtml = '<nav class="dc-tabs" role="tablist" aria-label="' + attr(biText("dc.tabsAria")) + '">' +
+      '<button type="button" class="dc-tab" role="tab" data-dc-pane="items" aria-selected="false">' + bi("dc.tabItems") + '</button>' +
+      '<button type="button" class="dc-tab dc-tab-new" role="tab" aria-selected="true"><span class="dc-plus" aria-hidden="true">＋</span>' + bi("dc.tabNew") + '</button>' +
+      '<button type="button" class="dc-tab" role="tab" data-dc-pane="backup" aria-selected="false">' + bi("dc.tabBackup") + '</button>' +
+      '</nav>';
+    var ncField = function (id, labelKey, opts) {
+      opts = opts || {};
+      return '<label class="field ed-field' + (opts.wide ? " wide" : "") + '"><span class="flabel">' + bi(labelKey) + (opts.req ? ' <span class="req">*</span>' : '') + '</span>' +
+        '<input id="' + id + '" class="input' + (opts.mono ? " mono-input" : "") + '" type="text" aria-label="' + attr(biText(labelKey)) + '" autocomplete="off" spellcheck="false"' +
+        (opts.inputmode ? ' inputmode="' + opts.inputmode + '"' : "") + (opts.placeholder ? ' placeholder="' + attr(opts.placeholder) + '"' : "") + '></label>';
+    };
+    var condInput = function (f) {
+      var showUnit = !!f.unit;
+      return '<label class="p1-field"><span class="p1-fl">' + bi(f.k) + '</span>' +
+        '<span class="p1-inputwrap"><input type="text" data-nc-cond="' + f.key + '" aria-label="' + attr(biText(f.k)) + '" autocomplete="off" spellcheck="false">' +
+        (f.unit ? '<span class="p1-unit" data-unit="' + attr(f.unit) + '">' + esc(f.unit) + '</span>' : '') +
+        '</span></label>';
+    };
+    var mainCondHtml = NC_MAIN_COND.map(condInput).join("");
+    var moreCondHtml = CUSTOM_COND_FIELDS.filter(function (f) { return !NC_MAIN_KEYS[f.key]; }).map(function (f) {
+      return '<label class="cond-field"><span class="cl">' + bi(f.k) + '</span><input type="text" data-nc-cond="' + f.key + '" aria-label="' + attr(biText(f.k)) + '" autocomplete="off" placeholder="—"></label>';
+    }).join("");
+
+    var html = '<main class="page dc-new-page">' +
+      '<header class="dc-hero">' +
+        '<div class="dc-hero-top"><button type="button" class="btn-back dc-back" data-action="custom-cancel">← ' + bi("dc.back") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+        '<h1>' + bi("ni.title") + '</h1>' +
+        '<p class="dc-hero-sub">' + bi("ni.sub") + '</p>' +
+      '</header>' + tabsHtml +
+      '<section class="ed-card">' +
+        '<h3 class="ed-card-h">' + bi("cs.formMeta") + '</h3>' +
+        '<div class="ed-grid">' +
+          ncField("nc-code", "ed.code", { req: true, mono: true, wide: true, placeholder: biText("ed.codePlaceholder") }) +
+          ncField("nc-name", "ed.name", { req: true, wide: true }) +
+          ncField("nc-car", "ed.car", {}) +
+          ncField("nc-rubber", "ed.rubber", { mono: true }) +
+          ncField("nc-mold", "ni.moldLabel", { mono: true, inputmode: "numeric", placeholder: "1" }) +
+        '</div>' +
+        '<p class="form-hint">' + bi("ni.moldHint") + '</p>' +
+      '</section>' +
+      '<section class="ed-card">' +
+        '<h3 class="ed-card-h">' + bi("ni.machineSection") + '</h3>' +
+        '<p class="form-hint">' + bi("ni.machineHint") + '</p>' +
+        '<div class="machine-grid nc-machine-grid" id="nc-machines" role="group" aria-label="' + attr(biText("ni.machineSection")) + '">' +
+          MACHINES.map(function (m) {
+            var on = nc.machines.indexOf(m) >= 0;
+            return '<button type="button" class="machine-btn nc-machine-btn" data-nc-machine="' + m + '" aria-pressed="' + (on ? "true" : "false") + '" aria-label="' + attr(biText("home.machineAria", { m: m })) + '">' + m + '<span class="unit">호기</span></button>';
+          }).join("") +
+        '</div>' +
+      '</section>' +
+      '<section class="ed-card">' +
+        '<h3 class="ed-card-h">' + bi("ni.condSection") + '</h3>' +
+        '<div class="p1-grid nc-cond-main" id="nc-cond">' + mainCondHtml + '</div>' +
+        '<details class="ed-more"><summary>' + bi("ni.moreCond") + '</summary><div class="cond-fields">' + moreCondHtml + '</div></details>' +
+      '</section>' +
+      '<section class="ed-card">' +
+        '<h3 class="ed-card-h">' + bi("se.secPhotos") + '</h3>' +
+        '<div class="photo-edit-grid">' +
+          '<div class="photo-edit-card" id="nc-photo-card-product"><h4>' + bi("se.productPhoto") + '</h4><div id="nc-photo-preview-product"></div>' +
+            '<div class="photo-btns"><label class="file-label">' + bi("se.addPhoto") + '<input type="file" id="nc-photo" accept="image/jpeg,image/png,image/webp" aria-label="' + attr(biText("se.photoProductAria")) + '"></label>' +
+            '<button type="button" class="btn btn-danger btn-sm" id="nc-photo-remove" hidden>' + bi("se.removePhoto") + '</button></div></div>' +
+          '<div class="photo-edit-card" id="nc-photo-card-mold"><h4>' + bi("se.moldPhoto") + '</h4><div id="nc-photo-preview-mold"></div>' +
+            '<div class="photo-btns"><label class="file-label">' + bi("se.addPhoto") + '<input type="file" id="nc-photo-mold" accept="image/jpeg,image/png,image/webp" aria-label="' + attr(biText("se.photoMoldAria")) + '"></label>' +
+            '<button type="button" class="btn btn-danger btn-sm" id="nc-photo-remove-mold" hidden>' + bi("se.removePhoto") + '</button></div></div>' +
+        '</div>' +
+        '<p class="field-error" id="nc-photo-error" role="alert" hidden></p>' +
+      '</section>' +
+      '<p class="form-error-box" id="nc-error" role="alert" hidden></p>' +
+      '<div class="sticky-actions ed-sticky"><button type="button" class="btn btn-ghost" data-action="custom-cancel">' + bi("ed.cancel") + '</button><button type="button" class="btn btn-gold" id="nc-save">' + bi("ed.save") + '</button></div>' +
+      '</main>';
+    app.innerHTML = html;
+
+    var ncPhotoKey = function (kind) { return kind === "mold" ? "moldPhoto" : "photo"; };
+    var renderPreview = function (kind) {
+      kind = kind || "product";
+      var key = ncPhotoKey(kind);
+      var prev = $("#nc-photo-preview-" + kind), rm = $("#nc-photo-remove" + (kind === "mold" ? "-mold" : ""));
+      if (!prev) return;
+      if (nc[key]) {
+        prev.innerHTML = '<img src="' + attr(nc[key]) + '" alt="' + attr(biText(kind === "mold" ? "se.moldPhoto" : "se.productPhoto")) + '">';
+        if (rm) rm.hidden = false;
+      } else {
+        prev.innerHTML = '<p class="photo-none">' + bi("se.noPhoto") + '</p>';
+        if (rm) rm.hidden = true;
+      }
+    };
+    renderPreview("product");
+    renderPreview("mold");
+
+    $$("[data-nc-machine]", app).forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var m = Number(btn.getAttribute("data-nc-machine"));
+        var i = nc.machines.indexOf(m);
+        if (i >= 0) nc.machines.splice(i, 1); else nc.machines.push(m);
+        if (nc.machines.indexOf(m) >= 0) btn.setAttribute("aria-pressed", "true");
+        else btn.setAttribute("aria-pressed", "false");
+        btn.classList.toggle("active", nc.machines.indexOf(m) >= 0);
+      });
+    });
+    $$("[data-nc-cond]", app).forEach(function (inp) {
+      inp.addEventListener("input", function () {
+        var unitEl = inp.parentNode && inp.parentNode.querySelector ? inp.parentNode.querySelector(".p1-unit") : null;
+        if (unitEl) unitEl.hidden = stdFieldHasUnit(inp.value, unitEl.getAttribute("data-unit") || "");
+      });
+    });
+    var bindNcPhoto = function (inputId, kind) {
+      var photoInput = $("#" + inputId);
+      if (!photoInput || !photoInput.addEventListener) return;
+      photoInput.addEventListener("change", function () {
+        var file = photoInput.files && photoInput.files[0];
+        var err = $("#nc-photo-error");
+        if (err) { err.hidden = true; err.textContent = ""; }
+        if (!file) return;
+        if (["image/jpeg", "image/png", "image/webp"].indexOf(file.type) < 0) {
+          if (err) { err.textContent = biText("se.errType"); err.hidden = false; }
+          return;
+        }
+        compressImageFile(file, 1200, 0.82).then(function (dataUrl) {
+          nc[ncPhotoKey(kind)] = dataUrl; renderPreview(kind); toast(biText("se.photoAdded"));
+        }).catch(function () {
+          if (err) { err.textContent = biText("se.errRead"); err.hidden = false; }
+        });
+      });
+    };
+    bindNcPhoto("nc-photo", "product");
+    bindNcPhoto("nc-photo-mold", "mold");
+    var rmBtn = $("#nc-photo-remove");
+    if (rmBtn && rmBtn.addEventListener) rmBtn.addEventListener("click", function () { nc.photo = ""; renderPreview("product"); });
+    var rmMoldBtn = $("#nc-photo-remove-mold");
+    if (rmMoldBtn && rmMoldBtn.addEventListener) rmMoldBtn.addEventListener("click", function () { nc.moldPhoto = ""; renderPreview("mold"); });
+
+    var saveBtn = $("#nc-save");
+    if (saveBtn && saveBtn.addEventListener) saveBtn.addEventListener("click", function () {
+      var code = String(($("#nc-code") || {}).value || "").trim();
+      var name = String(($("#nc-name") || {}).value || "").trim();
+      var car = String(($("#nc-car") || {}).value || "").trim();
+      var rubber = String(($("#nc-rubber") || {}).value || "").trim();
+      var err = $("#nc-error");
+      if (err) { err.hidden = true; err.textContent = ""; }
+      if (!code) { if (err) { err.textContent = biText("ed.errCode"); err.hidden = false; } var ce = $("#nc-code"); if (ce && ce.focus) ce.focus(); return; }
+      if (!name) { if (err) { err.textContent = biText("ni.errName"); err.hidden = false; } var ne = $("#nc-name"); if (ne && ne.focus) ne.focus(); return; }
+      if (!nc.machines.length) { if (err) { err.textContent = biText("ni.errMachine"); err.hidden = false; } return; }
+      var moldRaw = String((($("#nc-mold") || {}).value) || "").trim();
+      var moldNo = 1;
+      if (moldRaw) {
+        var mn = Number(moldRaw.replace(/[^0-9]/g, ""));
+        if (isFinite(mn) && mn > 0) moldNo = Math.round(mn);
+      }
+      var cond = {};
+      $$("[data-nc-cond]", app).forEach(function (inp) {
+        var key = inp.getAttribute("data-nc-cond");
+        var v = String(inp.value == null ? "" : inp.value).trim();
+        if (v) cond[key] = v;
+      });
+      var mlist = nc.machines.slice().sort(function (a, b) { return a - b; });
+      var machines = {};
+      var meterNum = cond.meterTotal != null ? Number(String(cond.meterTotal).replace(/[^0-9.]/g, "")) : NaN;
+      if (isFinite(meterNum) && meterNum > 0) mlist.forEach(function (m) { machines[String(m)] = meterNum; });
+      var nowIso = new Date().toISOString();
+      var id = nextUserId();
+      var photo = nc.photo || "";
+      var moldPhoto = nc.moldPhoto || "";
+      var item = {
+        id: id, code: code, name: name, rubber: rubber, cv: "", car: car, client: "",
+        sheet: code, source: "직접 추가 " + code, note: "", extraFields: [],
+        machines: machines, machineRange: mlist, grid: [], images: photo ? [photo] : [],
+        isUserAdded: true, moldNo: moldNo, updatedAt: nowIso
+      };
+      if (!lsSetJSON("user_items:" + id, item)) return;
+      /* 작업표준서 — auto-filled into the standard A4 template (std_patch) */
+      var f = {
+        code: code, name: name, processName: "성형",
+        equipment: "INJ (" + mlist.join(", ") + "호기)", car: car, material: rubber, cv: ""
+      };
+      CUSTOM_COND_FIELDS.forEach(function (cf) { if (cond[cf.key]) f[cf.key] = cond[cf.key]; });
+      lsSetJSON("std_patch:" + id, { fields: f, moldPhotoData: moldPhoto, productPhotoData: photo, updatedAt: nowIso, auto: true });
+      /* 체크시트 — auto-filled from the standard check sheet template (check_patch) */
+      var cp = buildCustomCheckPatch(item, { car: car, material: rubber, heatUpper: cond.heatUpper || "", heatLower: cond.heatLower || "", cureTime: cond.cureTime || "", injectionPressure: cond.injectionPressure || "" }, nowIso);
+      if (cp) lsSetJSON("check_patch:" + id, cp);
+      reloadData();
+      toast(biText("ni.saved"));
+      state.dc.savedMsg = biText("ni.saved");
+      state.dc.pane = "items";
+      state.dc.side = "standard";
+      state.dc.query = "";
+      state.newCustom = { machines: [], photo: "", moldPhoto: "" };
+      /* Jump straight to the preview: Page 1 (성형조건표) + Page 2 (체크시트) */
+      state.standard = { id: id, showOriginal: false, machine: mlist[0], fromNew: true };
+      state.stdZoom.inline = 1;
+      state.stdZoom.overlay = 1;
+      state.view = "standard";
+      closeZoom();
+      render();
+      window.scrollTo(0, 0);
+    });
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     GLOBAL EVENT DELEGATION
+     ═══════════════════════════════════════════════════════════════ */
+  document.addEventListener("click", function (e) {
+    var target = e.target;
+    if (!target || !target.closest) return;
+
+    var langPick = target.closest("[data-lang-pick]");
+    if (langPick) {
+      pickLang(langPick.getAttribute("data-lang-pick"));
+      return;
+    }
+
+    var machineBtn = target.closest("[data-machine]");
+    if (machineBtn) {
+      var m = Number(machineBtn.getAttribute("data-machine"));
+      var h = state.home;
+      h.machine = h.machine === m ? null : m;
+      h.mold = null; h.pickedItemId = null; h.needMachine = false;
+      h.choices = null; h.notfound = null; h.partial = null; h.error = "";
+      h.visible = 40;
+      h.submitted = false;
+      updateHomeUI();
+      return;
+    }
+
+    /* Step 1: tapping a suggested item number fills the search box and
+       points to the machine grid. */
+    var pickCodeBtn = target.closest("[data-pick-code]");
+    if (pickCodeBtn) {
+      pickItemCodeIntoSearch(pickCodeBtn.getAttribute("data-pick-code") || "");
+      return;
+    }
+
+    /* Step 2: mold chip — only selects/highlights the mold; it never
+       opens Detail by itself. The 확인 / OK button does that. */
+    var moldChip = target.closest("[data-mold-pick]");
+    if (moldChip) {
+      var hm = state.home;
+      var rawMold = moldChip.getAttribute("data-mold-pick");
+      if (rawMold === null || rawMold === "") return;
+      var pick = Number(rawMold);
+      if (!isFinite(pick)) return;
+      hm.mold = pick;
+      hm.pickedItemId = null;
+      hm.error = "";
+      updateHomeUI();
+      return;
+    }
+
+    /* Step 3 (multiple items share the mold): select the item number. */
+    var moldItemBtn = target.closest("[data-pick-mold-item]");
+    if (moldItemBtn) {
+      var hm2 = state.home;
+      var pickId = Number(moldItemBtn.getAttribute("data-pick-mold-item"));
+      hm2.pickedItemId = pickId;
+      updateHomeUI();
+      return;
+    }
+
+    var openItemBtn = target.closest("[data-open-item]");
+    if (openItemBtn) {
+      openDetail(Number(openItemBtn.getAttribute("data-open-item")), state.home.machine === null ? 0 : state.home.machine, "", state.home.mold, false);
+      return;
+    }
+
+    var moldBtn = target.closest("[data-choose-mold]");
+    if (moldBtn && state.home.choices) {
+      var id = Number(moldBtn.getAttribute("data-choose-mold"));
+      var chosen = (state.home.choices.choices || []).filter(function (c) { return c.id === id; })[0];
+      if (chosen) openDetail(chosen.id, state.home.choices.machine || 0, "", chosen.moldNumber || 1, true);
+      return;
+    }
+
+    var dcTabBtn = target.closest("[data-dc-tab]");
+    if (dcTabBtn) {
+      var tabVal = dcTabBtn.getAttribute("data-dc-tab");
+      state.dc.side = tabVal === "check" ? "check" : "standard";
+      state.dc.pane = "items";
+      state.dc.savedMsg = "";
+      state.dc.query = "";
+      state.dc.visible = 60;
+      renderDataCenter();
+      return;
+    }
+
+    /* Data Center top tabs (품목 수정 / 백업 · 관리) */
+    var dcPaneBtn = target.closest("[data-dc-pane]");
+    if (dcPaneBtn) {
+      state.dc.pane = dcPaneBtn.getAttribute("data-dc-pane") === "backup" ? "backup" : "items";
+      state.dc.savedMsg = "";
+      state.view = "dataCenter";
+      closeZoom();
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
+
+    /* Unified item editor tabs (기본 · 사진 / 성형조건표 1P / 체크시트 2P) */
+    var edTabBtn = target.closest("[data-ed-tab]");
+    if (edTabBtn) {
+      captureEditorDraft();
+      state.editItem.tab = edTabBtn.getAttribute("data-ed-tab");
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
+
+    var chkZoomBtn = target.closest("[data-chk-zoom]");
+    if (chkZoomBtn) {
+      var zAct = chkZoomBtn.getAttribute("data-chk-zoom");
+      if (zAct === "in") setChkZoom((Number(state.chkZoom) || 1) * 1.25);
+      else if (zAct === "out") setChkZoom((Number(state.chkZoom) || 1) / 1.25);
+      else setChkZoom(1);
+      return;
+    }
+
+    var dcItem = target.closest("[data-dc-item]");
+    if (dcItem) {
+      openItemEditor(Number(dcItem.getAttribute("data-dc-item")), "dataCenter");
+      return;
+    }
+
+    var actionEl = target.closest("[data-action]");
+    if (!actionEl) return;
+    var action = actionEl.getAttribute("data-action");
+
+    switch (action) {
+      case "open-lang": openLangSheet(); break;
+      case "mold-ok": confirmMoldPick(); break;
+      case "close-lang": closeLangSheet(); break;
+      case "close-zoom": closeZoom(); break;
+      case "open-dc": openDataCenter(); break;
+      case "dc-back": goHome(); break;
+      case "back-detail": backFromDetail(); break;
+      case "home": goHome(); break;
+      case "edit-item": openItemEditor(state.detail.id, "detail"); break;
+      case "open-standard": openStandard(state.detail.id, state.detail.machine); break;
+      case "open-check": openCheckSheet(state.detail.id); break;
+      case "chk-back": backFromCheck(); break;
+      case "chk-edit-back": state.view = "dataCenter"; state.dc.pane = "items"; state.dc.side = "standard"; render(); window.scrollTo(0, 0); break;
+      case "chk-reset": resetCheckEdits(state.view === "editItem" ? state.editItem.id : state.editCheck.id); break;
+      case "chk-delete-ask":
+        (function () { var a = $("#chk-delete-ask"); var b = $("#chk-delete-confirm"); if (a) a.hidden = true; if (b) b.hidden = false; })();
+        break;
+      case "chk-delete-cancel":
+        (function () { var a = $("#chk-delete-ask"); var b = $("#chk-delete-confirm"); if (a) a.hidden = false; if (b) b.hidden = true; })();
+        break;
+      case "chk-delete-yes": if (state.editCheck.id != null) deleteUserItem(state.editCheck.id); break;
+      case "new-custom": openNewCustom(); break;
+      case "custom-cancel": state.view = "dataCenter"; state.dc.pane = "items"; render(); window.scrollTo(0, 0); break;
+      case "std-back": backFromStandard(); break;
+      case "std-print": window.print(); break;
+      case "std-print-p1": printSplitSheet("p1"); break;
+      case "std-print-p2": printSplitSheet("p2"); break;
+      case "std-zoom": openStdZoom(); break;
+      case "std-toggle-original": state.standard.showOriginal = !state.standard.showOriginal; updateStdPreview(); break;
+      case "toggle-grid-cols":
+        state.detail.showAllCols = !state.detail.showAllCols;
+        (function () {
+          var full = getItemFull(state.detail.id);
+          if (!full) return;
+          var slot = $("#grid-table-slot");
+          if (slot) slot.innerHTML = renderGridTable(full.grid, state.detail.query, state.detail.machine, state.detail.showAllCols);
+        })();
+        break;
+      /* 2026-12-25 #9628 — 압력·속도 toolbar button: open/close the 8-row
+         인젝션 압,속 panel right below the Excel toolbar for this item + machine. */
+      case "toggle-injps":
+        state.detail.psOpen = !state.detail.psOpen;
+        syncInjPsDetailUi();
+        (function () {
+          var panel = $("#injps-detail-panel");
+          if (panel && panel.scrollIntoView) { try { panel.scrollIntoView({ block: "nearest" }); } catch (e) {} }
+        })();
+        break;
+      case "edit-injps":
+        openInjPsEditor(state.detail.id, state.detail.machine);
+        break;
+      case "more-results":
+        state.home.visible += 40;
+        updateHomeResults();
+        break;
+      case "dc-more":
+        state.dc.visible += 60;
+        renderDcList();
+        break;
+      case "dc-clear":
+        state.dc.query = ""; state.dc.visible = 60;
+        (function () {
+          var inp = $("#dc-search");
+          if (inp) { inp.value = ""; inp.focus(); }
+          var clearBtn = $("#dc-clear");
+          if (clearBtn) clearBtn.hidden = true;
+          renderDcList();
+        })();
+        break;
+      case "dc-add": openItemEditor(null, "dataCenter"); break;
+      case "export-backup": exportBackup(); break;
+      case "import-backup":
+        (function () { var inp = $("#import-file"); if (inp) inp.click(); })();
+        break;
+      case "editor-preview":
+        (function () {
+          var ed = state.editItem;
+          if (!ed.draft || ed.id == null) return;
+          captureEditorDraft();
+          var tab = ed.tab;
+          if (!saveItemEditorDraft({ preview: true })) return;
+          var m = ed.draft ? ed.draft.machine : getCheckMachine(ed.id, 0);
+          state.standard = { id: Number(ed.id), showOriginal: false, machine: m || 0, fromEditor: true, editorTab: tab || "basic" };
+          state.stdZoom.inline = 1;
+          state.stdZoom.overlay = 1;
+          state.view = "standard";
+          closeZoom();
+          render();
+          window.scrollTo(0, 0);
+        })();
+        break;
+      case "editor-cancel":
+        if (state.editItem.returnTo === "detail" && state.detail.id != null) {
+          state.view = "detail";
+        } else {
+          state.view = "dataCenter";
+          state.dc.pane = "items";
+        }
+        closeZoom();
+        render();
+        window.scrollTo(0, 0);
+        break;
+      case "reset-all-edits":
+        openModal({
+          titleHtml: bi("dc.resetAllTitle"),
+          bodyHtml: bi("dc.resetAllBody"),
+          confirmLabel: biText("dc.resetAllConfirm"),
+          cancelLabel: biText("dc.importCancel"),
+          onConfirm: resetAllCustomEdits
+        });
+        break;
+      case "std-editor-cancel":
+        state.view = "dataCenter";
+        state.dc.pane = "items";
+        render();
+        window.scrollTo(0, 0);
+        break;
+      case "delete-user-ask":
+        (function () {
+          var ask = $("#delete-ask"); var box = $("#delete-confirm");
+          if (ask) ask.hidden = true;
+          if (box) box.hidden = false;
+        })();
+        break;
+      case "delete-user-cancel":
+        (function () {
+          var ask = $("#delete-ask"); var box = $("#delete-confirm");
+          if (ask) ask.hidden = false;
+          if (box) box.hidden = true;
+        })();
+        break;
+      case "delete-user-confirm":
+        if (state.editItem.id != null) deleteUserItem(state.editItem.id);
+        break;
+      default: break;
+    }
+  });
+
+  /* ═══════════════════════════════════════════════════════════════
+     RENDER
+     ═══════════════════════════════════════════════════════════════ */
+  function render() {
+    closeZoom();
+    switch (state.view) {
+      case "home": renderHome(); break;
+      case "detail": renderDetail(); break;
+      case "standard": renderStandard(); break;
+      case "dataCenter": renderDataCenter(); break;
+      case "editItem": renderItemEditorView(); break;
+      case "editStandard": renderStandardEditor(); break;
+      case "checkSheet": renderCheckSheet(); break;
+      case "editCheck": renderCheckEditor(); break;
+      case "newCustom": renderNewCustomItem(); break;
+      default: renderHome();
+    }
+  }
+
+  /* 2026-12-25 #9884/#10027/#10060/#10090/#10169/#10211 — startup splash with the user's OWN
+     SHINSUNG intro (736×414, 3.0s, 16:9, Gemini sparkle removed with ffmpeg
+     delogo so 100% of the original framing stays intact).
+     The animated WebP (intro.webp — 736×414, 15 fps, 45 frames, 3.0 s, 527 KB, plays
+     once) is inlined as a data:image/webp;base64,... URI in data/intro.js
+     (window.__SHINSUNG_INTRO_ART__) — the exact same mechanism as
+     window.__SHINSUNG_LOGO__ / data/images.js. Pickle's sandboxed iPhone
+     mini-app WebView does not guarantee relative binary asset paths like
+     src="intro.webp" (img.onerror silently closed the splash in milliseconds),
+     whereas an inline data: URI loads everywhere: iPhone WKWebView, Android
+     WebView, macOS/Windows browsers and the offline PC/Wi-Fi server.py.
+     A fullscreen dark overlay above the already-rendered Home; tap / click /
+     Esc / Enter skips. The splash plays on EVERY fresh open of the app: only
+     the in-memory window.__SHINSUNG_INTRO_DONE__ flag suppresses a replay
+     inside the same open (no web storage — it can persist across soft
+     reopens; no motion-preference skip — iOS Reduce Motion must not hide
+     it). A 3.0s timer started on img.onload lets the logo finish, a 4.5s hard
+     cap and img.onerror always close it, and the 0.55s CSS fade reveals Home —
+     a dark screen can never trap the user.
+     #10133/#10142/#10211 — STARTUP SOUND (ALWAYS ON by default): the audio track of
+     the user's own intro video, time-stretched with atempo onto the same
+     0.667× timeline as the splash (video 10.03s → 3.00s; atempo 2.0 × 1.671111 =
+     3.3422×), 0.02s fade-in, 0.20s fade-out at 2.80–3.00s, peak −3.1 dBFS, MP3 96 kbps
+     stereo 48 kHz, 36,576 bytes, inlined as data:audio/mpeg;base64,... in data/intro.js
+     (window.__SHINSUNG_INTRO_AUDIO__). One Audio element (preload="auto",
+     muted=false, volume 0.9): play() is attempted the moment the splash opens
+     (PC / Android / desktop browsers). When the WebView blocks unmuted autoplay
+     (iOS WKWebView/Safari) the splash is NOT disturbed: a small "🔊 Sound"
+     pill appears beside "✕ Skip"; the very first pointerdown/touchstart/click
+     anywhere on the splash — or the pill — unlocks and plays the sound WITHOUT
+     skipping the intro. Every close/skip pauses and rewinds the audio so it
+     can never bleed onto Home.
+     #10181 — SEAMLESS REVEAL: the splash ground is the same dark navy as Home
+     (radial #0b1d3a → #071225); on close the splash dissolves (opacity 0,
+     scale 1.04, 0.55s) while #app materialises (opacity 0→1, scale .985→1,
+     0.55s), so the search screen grows out of the glowing logo with no cut. */
+  var INTRO_ART_FALLBACK = "intro.webp";
+  var INTRO_HOLD_MS = 3000;     /* animated WebP = 45 frames x 66.7ms = 3.0s (#10211) */
+  var INTRO_SAFETY_MS = 4500;   /* hard cap: never trap the user on a dark screen */
+  var INTRO_FADE_MS = 600;      /* matches the .intro-splash 0.55s dissolve + 50ms margin (#10181) */
+  var INTRO_AUDIO_VOLUME = 0.9; /* #10211 — sound ALWAYS ON by default, loud & clear */
+  var introAudioRef = null;     /* last Audio element (debug hook only) */
+  function introArtSrc() {
+    try {
+      var inlineArt = window.__SHINSUNG_INTRO_ART__;
+      if (typeof inlineArt === "string" && inlineArt.indexOf("data:image/webp;base64,") === 0) return inlineArt;
+    } catch (e) { /* fall back to the relative file below */ }
+    return INTRO_ART_FALLBACK;
+  }
+  function introAudioSrc() {
+    try {
+      var inlineAudio = window.__SHINSUNG_INTRO_AUDIO__;
+      if (typeof inlineAudio === "string" && inlineAudio.indexOf("data:audio/mpeg;base64,") === 0) return inlineAudio;
+    } catch (e2) {}
+    return "";
+  }
+  function introNow() {
+    try { if (window.performance && typeof window.performance.now === "function") return window.performance.now(); } catch (e3) {}
+    return Date.now();
+  }
+  function introMemoryDone() {
+    try { return window.__SHINSUNG_INTRO_DONE__ === true; } catch (e) { return false; }
+  }
+  function introMarkDone() {
+    try { window.__SHINSUNG_INTRO_DONE__ = true; } catch (e) {}
+  }
+  function introSkipLabel() {
+    var t = uiLang === "ko" ? K("intro.skip") : L("intro.skip");
+    return t || K("intro.skip") || "Skip";
+  }
+  function introSoundLabel() {
+    var t = uiLang === "ko" ? K("intro.sound") : L("intro.sound");
+    return t || K("intro.sound") || "Sound";
+  }
+  function introSplashAllowed() {
+    /* #10090 — in-memory flag ONLY: every fresh app open plays the intro;
+       internal navigation inside the same open never replays it. */
+    return !introMemoryDone();
+  }
+  function initIntroSplash() {
+    if (!introSplashAllowed()) return null;
+    var host = document.body;
+    if (!host || !host.appendChild) return null;
+    var existing = null;
+    try { existing = document.getElementById ? document.getElementById("intro-splash") : null; } catch (e0) {}
+    if (existing) return existing;
+    var openedAt = introNow();
+    var aSrc = introAudioSrc();
+    var overlay = document.createElement("div");
+    overlay.id = "intro-splash";
+    overlay.className = "intro-splash";
+    overlay.setAttribute("role", "presentation");
+    overlay.innerHTML = '<img id="intro-art" class="intro-art" src="' + attr(introArtSrc()) + '" alt="" aria-hidden="true" draggable="false">' +
+      '<div class="intro-actions">' +
+      (aSrc ? '<button type="button" id="intro-sound" class="intro-sound" aria-label="' + attr(biText("intro.sound")) + '" aria-pressed="false">' +
+        '<span class="intro-sound-ico" aria-hidden="true">🔊</span><span class="intro-sound-txt">' + esc(introSoundLabel()) + '</span></button>' : '') +
+      '<button type="button" id="intro-skip" class="intro-skip" aria-label="' + attr(biText("intro.skip")) + '">✕ ' + esc(introSkipLabel()) + '</button>' +
+      '</div>';
+    host.appendChild(overlay);
+    var root = document.documentElement;
+    if (root && root.classList) root.classList.add("intro-lock");
+    var art = overlay.querySelector ? overlay.querySelector("#intro-art") : null;
+    var soundBtn = overlay.querySelector ? overlay.querySelector("#intro-sound") : null;
+    var skipBtn = overlay.querySelector ? overlay.querySelector("#intro-skip") : null;
+    var done = false, hold = null, safety = null;
+    var audio = null, soundOn = false, blocked = false, userMuted = false, unlockTries = 0;
+    if (aSrc && typeof window.Audio === "function") {
+      try {
+        audio = new window.Audio(aSrc);
+        audio.preload = "auto";
+        audio.muted = false;          /* #10211 — never start muted */
+        audio.defaultMuted = false;
+        audio.volume = INTRO_AUDIO_VOLUME;
+        introAudioRef = audio;
+      } catch (eA) { audio = null; }
+    }
+    var setSoundUI = function (state) {
+      if (!soundBtn) return;
+      if (soundBtn.classList) {
+        if (state === "on") { soundBtn.classList.remove("is-blocked"); soundBtn.classList.add("is-on"); }
+        else if (state === "blocked") { soundBtn.classList.remove("is-on"); soundBtn.classList.add("is-blocked"); }
+        else { soundBtn.classList.remove("is-on"); soundBtn.classList.remove("is-blocked"); }
+      }
+      try { soundBtn.setAttribute("aria-pressed", state === "on" ? "true" : "false"); } catch (eS) {}
+      var ico = soundBtn.querySelector ? soundBtn.querySelector(".intro-sound-ico") : null;
+      if (ico) { try { ico.textContent = state === "off" ? "🔇" : "🔊"; } catch (eI) {} }
+    };
+    var audioDur = function () {
+      try { if (isFinite(audio.duration) && audio.duration > 0.3) return audio.duration; } catch (eD) {}
+      return INTRO_HOLD_MS / 1000;
+    };
+    var startHold = function () {
+      if (done || hold) return;
+      hold = setTimeout(function () { close(true); }, INTRO_HOLD_MS);
+    };
+    var holdForAudio = function (rest) {
+      if (done) return;
+      if (hold) { clearTimeout(hold); hold = null; }
+      hold = setTimeout(function () { close(true); }, Math.max(400, Math.round(rest * 1000) + 120));
+    };
+    var close = function (markDone) {
+      if (done) return;
+      done = true;
+      if (markDone !== false) introMarkDone();
+      if (hold) { clearTimeout(hold); hold = null; }
+      if (safety) { clearTimeout(safety); safety = null; }
+      /* #10133 — the sound stops and rewinds with the splash: never bleeds onto Home. */
+      if (audio) { try { audio.pause(); audio.currentTime = 0; } catch (eP) {} }
+      if (window.removeEventListener) window.removeEventListener("keydown", onKey, true);
+      if (root && root.classList) {
+        root.classList.remove("intro-lock");
+        /* #10181 — Home materialises (opacity 0→1, scale .985→1) while the splash dissolves */
+        if (root.classList.add) root.classList.add("intro-reveal");
+      }
+      overlay.classList.add("is-leaving");
+      setTimeout(function () {
+        if (overlay.parentNode && overlay.parentNode.removeChild) overlay.parentNode.removeChild(overlay);
+        if (root && root.classList && root.classList.remove) root.classList.remove("intro-reveal");
+      }, INTRO_FADE_MS);
+    };
+    var tryPlay = function () {
+      if (!audio || done) return;
+      try {
+        var dur = audioDur();
+        var el = (introNow() - openedAt) / 1000;
+        var from = (el > 0.05 && el < dur - 0.35) ? el : 0;
+        if (from > 0) { try { audio.currentTime = from; } catch (eT) {} }
+        else if (el >= dur - 0.35) holdForAudio(dur); /* little left: replay from 0 and let it finish */
+        var pr = audio.play();
+        if (pr && typeof pr.then === "function") {
+          pr.then(function () {
+            if (done) { try { audio.pause(); audio.currentTime = 0; } catch (eQ) {} return; }
+            soundOn = true; blocked = false; userMuted = false; setSoundUI("on");
+          }, function () {
+            if (done) return;
+            soundOn = false; blocked = true; setSoundUI(userMuted ? "off" : "blocked");
+          });
+        } else {
+          soundOn = true; blocked = false; setSoundUI("on");
+        }
+      } catch (e) {
+        soundOn = false; blocked = true; setSoundUI(userMuted ? "off" : "blocked");
+      }
+    };
+    var lastSoundAct = 0;
+    var onSoundAct = function (e) {
+      if (e) {
+        if (e.stopPropagation) e.stopPropagation(); /* tapping 🔊 never skips the intro */
+        if (e.preventDefault) e.preventDefault();
+      }
+      if (!audio || done) return;
+      var now = introNow();
+      if (now - lastSoundAct < 400) return;
+      lastSoundAct = now;
+      if (soundOn) {
+        try { audio.pause(); } catch (eP2) {}
+        soundOn = false; userMuted = true; blocked = false; setSoundUI("off");
+        return;
+      }
+      tryPlay();
+    };
+    var lastOverlayAct = 0;
+    var onOverlayAct = function (e) {
+      if (done) return;
+      /* #10181 — cancel the touch gesture's synthetic click: once .is-leaving sets
+         pointer-events:none, that click would otherwise land on Home underneath
+         (e.g. opening Data Center) straight after the user skipped the intro. */
+      if (e && e.type === "touchend" && e.preventDefault) e.preventDefault();
+      var t = e && e.target;
+      if (t && (t === soundBtn || t === skipBtn)) return;
+      if (soundBtn && t && soundBtn.contains && soundBtn.contains(t)) return;
+      var now = introNow();
+      if (now - lastOverlayAct < 400) return;
+      lastOverlayAct = now;
+      /* #10133 — first tap on the splash while autoplay is blocked turns the sound on
+         instead of skipping; the next tap (or ✕ Skip) skips as usual. */
+      if (audio && blocked && !soundOn && !userMuted && unlockTries < 1) {
+        unlockTries++;
+        tryPlay();
+        return;
+      }
+      close(true);
+    };
+    var onSkipAct = function (e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      close(true);
+    };
+    var onKey = function (e) {
+      var k = e && (e.key || e.keyCode);
+      if (k === "Escape" || k === "Esc" || k === 27 || k === "Enter" || k === 13 || k === " " || k === "Spacebar" || k === 32) close(true);
+    };
+    /* #10211 — sound ALWAYS ON: the very first pointer/touch gesture anywhere on the
+       splash unlocks a blocked autoplay as early as possible (pointerdown fires before
+       click, so the sound starts on the first touch without skipping the intro).
+       It never closes the splash and shares the 400ms throttle with onOverlayAct. */
+    var onFirstGesture = function (e) {
+      if (done) return;
+      var tg = e && e.target;
+      if (tg && (tg === soundBtn || tg === skipBtn)) return;
+      if (soundBtn && tg && soundBtn.contains && soundBtn.contains(tg)) return;
+      if (!(audio && blocked && !soundOn && !userMuted && unlockTries < 1)) return;
+      var nowG = introNow();
+      if (nowG - lastOverlayAct < 400) return;
+      lastOverlayAct = nowG;
+      unlockTries++;
+      tryPlay();
+    };
+    overlay.addEventListener("pointerdown", onFirstGesture);
+    overlay.addEventListener("touchstart", onFirstGesture);
+    overlay.addEventListener("click", onOverlayAct);
+    overlay.addEventListener("touchend", onOverlayAct);
+    if (soundBtn && soundBtn.addEventListener) {
+      soundBtn.addEventListener("click", onSoundAct);
+      soundBtn.addEventListener("touchend", onSoundAct);
+    }
+    if (skipBtn && skipBtn.addEventListener) {
+      skipBtn.addEventListener("click", onSkipAct);
+      skipBtn.addEventListener("touchend", onSkipAct);
+    }
+    if (window.addEventListener) window.addEventListener("keydown", onKey, true);
+    if (art && art.addEventListener) {
+      art.addEventListener("load", startHold);
+      art.addEventListener("error", function () { close(true); });
+    }
+    /* A cached / already-decoded image can finish before the listeners attach. */
+    if (art && art.complete === true && art.naturalWidth > 0) startHold();
+    safety = setTimeout(function () { close(false); }, INTRO_SAFETY_MS);
+    /* #10133 — try to start the sound right away (allowed on PC / Android / some
+       WebViews; iOS WKWebView rejects it without a gesture → the 🔊 pill appears). */
+    if (audio) { blocked = true; tryPlay(); }
+    return overlay;
+  }
+
+  reloadData();
+  render();
+  /* #9884 — Home is already rendered underneath; the splash overlays it. */
+  try { initIntroSplash(); } catch (e) {}
+
+  /* Keep the fitted A4 sheet inside the viewport after rotation/resize. */
+  window.addEventListener("resize", function () {
+    applyStdZoom("inline");
+    if ($("#a4-scroll-overlay")) applyStdZoom("overlay");
+    fitCheckSheets();
+  });
+
+  /* Read-only hooks for the offline verification script (no UI effect). */
+  window.__AAITTEM_DEBUG__ = {
+    state: state,
+    getItems: function () { return ITEMS; },
+    reloadData: reloadData,
+    getItemFull: getItemFull,
+    selfMergedRow: selfMergedRow,
+    findFamilyChoices: findFamilyChoices,
+    getSuggestions: getSuggestions,
+    getLiveResults: getLiveResults,
+    getCondition: getCondition,
+    getStandard: getStandard,
+    getStats: getStats,
+    buildStandardSheet: buildStandardSheet,
+    standardContext: standardContext,
+    standardPrefillFields: standardPrefillFields,
+    machineValueFor: machineValueFor,
+    allMachineRows: function () { return ALL_MACHINE_ROWS; },
+    clientList: clientList,
+    assignMoldNumbers: assignMoldNumbers,
+    extractMoldNumber: extractMoldNumber,
+    homeMoldState: homeMoldState,
+    homeMoldPanelState: homeMoldPanelState,
+    moldCandidateList: moldCandidateList,
+    matchCodeLabels: matchCodeLabels,
+    confirmMoldPick: confirmMoldPick,
+    pickItemCodeIntoSearch: pickItemCodeIntoSearch,
+    sourceMoldOf: sourceMoldOf,
+    familyMoldOf: familyMoldOf,
+    filterResultsByMold: filterResultsByMold,
+    familyKey: familyKey,
+    normalizeCode: normalizeCode,
+    typoKey: typoKey,
+    shortSource: shortSource,
+    displaySourceFile: displaySourceFile,
+    render: render,
+    renderDataCenter: renderDataCenter,
+    renderDcList: renderDcList,
+    openDetail: openDetail,
+    openStandard: openStandard,
+    openDataCenter: openDataCenter,
+    openItemEditor: openItemEditor,
+    openStandardEditor: openStandardEditor,
+    getCheckSheet: getCheckSheet,
+    checkSheetHtml: checkSheetHtml,
+    machineEquipName: machineEquipName,
+    machineEquipDisplay: machineEquipDisplay,
+    resolveActiveMachine: resolveActiveMachine,
+    getCheckMachine: getCheckMachine,
+    setCheckMachine: setCheckMachine,
+    syncCheckMachineUI: syncCheckMachineUI,
+    openCheckSheet: openCheckSheet,
+    openCheckEditor: openCheckEditor,
+    openNewCustom: openNewCustom,
+    resetAllCustomEdits: resetAllCustomEdits,
+    effectiveCheckModel: effectiveCheckModel,
+    checkEffective: checkEffective,
+    saveItemEditorDraft: saveItemEditorDraft,
+    getEditorDraft: function () { return state.editItem.draft; },
+    setChkZoom: setChkZoom,
+    resetCheckEdits: resetCheckEdits,
+    saveCheckEdits: saveCheckEdits,
+    buildCustomCheckPatch: buildCustomCheckPatch,
+    printSplitSheet: printSplitSheet,
+    stdZoom: function () { return { inline: state.stdZoom.inline, overlay: state.stdZoom.overlay }; },
+    setStdZoom: setStdZoom,
+    stepStdZoom: stepStdZoom,
+    openStdZoom: openStdZoom,
+    closeZoom: closeZoom,
+    getLang: langCode,
+    setLang: pickLang,
+    bi: bi,
+    biText: biText,
+    K: K,
+    L: L,
+    openLangSheet: openLangSheet,
+    initIntroSplash: initIntroSplash,
+    introSplashAllowed: introSplashAllowed,
+    introAudioSrc: introAudioSrc,
+    introAudio: function () { return introAudioRef; },
+    langs: function () { return LANG_ORDER.slice(); },
+    langMeta: function () { return LANG_META; }
+  };
+})();
