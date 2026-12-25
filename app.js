@@ -2284,6 +2284,27 @@
   }
 
   function closeZoom() { var z = $("#zoom-root"); if (z) z.innerHTML = ""; }
+  /* #12247 — tap the dark backdrop OUTSIDE the sheet (the overlay itself, the
+     empty space around a fitted sheet, or the zoom body) to close the zoom
+     overlay. Taps on the sheet, the top bar or the zoom toolbar never close
+     it, and a drag/scroll (pointer moved > 12px) never counts as a tap. */
+  function bindZoomBackdropClose(bd) {
+    if (!bd || !bd.addEventListener) return;
+    var down = null;
+    bd.addEventListener("pointerdown", function (e) {
+      down = { x: Number(e.clientX) || 0, y: Number(e.clientY) || 0 };
+    });
+    bd.addEventListener("click", function (e) {
+      var t = e.target;
+      if (t && t.closest && t.closest(".a4-stage, .zoom-top, .a4-toolbar")) return;
+      if (down) {
+        var dx = (Number(e.clientX) || 0) - down.x, dy = (Number(e.clientY) || 0) - down.y;
+        down = null;
+        if (Math.sqrt(dx * dx + dy * dy) > 12) return;
+      }
+      closeZoom();
+    });
+  }
 
   function openPhotoZoom(src, code) {
     var z = $("#zoom-root");
@@ -3899,7 +3920,7 @@
         '<div class="a4-scroll" id="a4-scroll-overlay">' + stdSheetWrapHtml(inner, "overlay") + '</div>' +
       '</div></div>';
     var bd = $("#std-zoom");
-    if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "std-zoom") closeZoom(); });
+    bindZoomBackdropClose(bd);
     bindStdZoomButtons();
     bindA4Zoom("overlay");
     applyStdZoom("overlay");
@@ -3932,7 +3953,7 @@
         '<div class="a4-scroll" id="a4-scroll-overlay"><div class="a4-stage" id="a4-stage-overlay"><div class="a4-sheet-fit std-container" id="a4-sheet-overlay" data-pages="1"><div class="chk-sheet" id="chk-sheet-overlay">' + ctx.html + '</div></div></div></div>' +
       '</div></div>';
     var bd = $("#std-zoom");
-    if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "std-zoom") closeZoom(); });
+    bindZoomBackdropClose(bd);
     /* re-render the overlay body if the year/month/machine selector changes
        while the P2 overlay is closed — here it is a static badge only */
     bindStdZoomButtons();
@@ -7086,6 +7107,20 @@
     var t = uiLang === "ko" ? K("intro.sound") : L("intro.sound");
     return t || K("intro.sound") || "Sound";
   }
+  /* #12270 — iPhone Silent Mode (🔕) mutes BOTH <audio> and Web Audio unless the
+     page audio session is "playback". navigator.audioSession.type = "playback"
+     (iOS 17+ Safari / WKWebView) routes the intro sound through the media
+     channel, so the first tap is audible even with the hardware ring/silent
+     switch ON. Must run BEFORE new AudioContext() / audio.play(). Guarded — a
+     harmless no-op on browsers that do not expose navigator.audioSession. */
+  function introEnablePlaybackSession() {
+    try {
+      if (typeof navigator !== "undefined" && navigator && navigator.audioSession &&
+          navigator.audioSession.type !== "playback") {
+        navigator.audioSession.type = "playback";
+      }
+    } catch (eAS) {}
+  }
   function introSplashAllowed() {
     /* #10090 — in-memory flag ONLY: every fresh app open plays the intro;
        internal navigation inside the same open never replays it. */
@@ -7100,6 +7135,7 @@
     if (existing) return existing;
     var openedAt = introNow();
     var aSrc = introAudioSrc();
+    introEnablePlaybackSession();   /* #12270 — before Audio / AudioContext are created */
     var overlay = document.createElement("div");
     overlay.id = "intro-splash";
     overlay.className = "intro-splash";
@@ -7177,8 +7213,24 @@
     var startWA = function () {
       if (!waCtx || !waBuf || done) return false;
       try {
-        if (waCtx.state === "suspended" && typeof waCtx.resume === "function") {
-          try { var wpr = waCtx.resume(); if (wpr && typeof wpr.catch === "function") wpr.catch(function () {}); } catch (eWr) {}
+        introEnablePlaybackSession();   /* #12270 — audible even in iPhone Silent Mode (🔕) */
+        if (waCtx.state !== "running" && waCtx.state !== "closed" && typeof waCtx.resume === "function") {
+          /* #12270 — a context created before the gesture starts "suspended"
+             (or "interrupted") on iOS: resume it inside this gesture and make
+             sure a refused resume never leaves the UI claiming "sound on". */
+          try {
+            var wpr = waCtx.resume();
+            if (wpr && typeof wpr.then === "function") {
+              var wpr2 = wpr.then(function () {
+                /* resumed → the BufferSource queued by start() now plays */
+              }, function () {
+                if (done || activeBackend !== "wa") return;
+                soundOn = false; blocked = true; activeBackend = "";
+                setSoundUI(userMuted ? "off" : "blocked");
+              });
+              if (wpr2 && typeof wpr2.catch === "function") wpr2.catch(function () {});
+            } else if (wpr && typeof wpr.catch === "function") wpr.catch(function () {});
+          } catch (eWr) {}
         }
         stopAudioOnly();              /* #11879 — never let <audio> and Web Audio sound together */
         stopWA();
@@ -7255,6 +7307,7 @@
     };
     var tryPlay = function () {
       if (!audio || done) return;
+      introEnablePlaybackSession();   /* #12270 — audible even in iPhone Silent Mode (🔕) */
       var seq = ++playSeq;
       try {
         var dur = audioDur();
@@ -7294,13 +7347,31 @@
     };
     var unlockSound = function () {
       if (done || soundOn) return;
-      /* #11879 — resume the AudioContext SYNCHRONOUSLY inside the gesture (iOS
-         only accepts resume + BufferSource.start() in the same gesture task),
-         then pick the reliable backend: Web Audio when <audio>.play() was
-         blocked/rejected or the element is not ready yet (readyState < 1);
+      unlockTries++;
+      /* #12270 — iPhone Silent Mode (🔕): switch the audio session to "playback"
+         first, then resume the AudioContext SYNCHRONOUSLY inside the gesture
+         (iOS only accepts resume + BufferSource.start() in the same gesture
+         task), then pick the reliable backend: Web Audio when <audio>.play()
+         was blocked/rejected or the element is not ready yet (readyState < 1);
          otherwise HTMLAudio first, whose rejection handler falls back to WA. */
-      if (waCtx && typeof waCtx.resume === "function" && waCtx.state === "suspended") {
-        try { var ure = waCtx.resume(); if (ure && typeof ure.catch === "function") ure.catch(function () {}); } catch (eUr) {}
+      introEnablePlaybackSession();
+      if (waCtx && typeof waCtx.resume === "function" && waCtx.state !== "running" && waCtx.state !== "closed") {
+        try {
+          var ure = waCtx.resume();
+          if (ure && typeof ure.then === "function") {
+            var ure2 = ure.then(function () {
+              /* #12270 — resume completed after the synchronous attempt: if
+                 nothing is sounding yet (e.g. only <audio> was tried and stayed
+                 silent), start Web Audio now so the tap is never silently lost. */
+              if (!done && !soundOn && !userMuted && !waSrc && activeBackend !== "audio" &&
+                  waCtx && waBuf && waCtx.state === "running") startWA();
+            }, function () {
+              /* #12270 — resume refused: fall back cleanly to <audio>. */
+              if (!done && !soundOn && !userMuted && audio && activeBackend !== "audio") tryPlay();
+            });
+            if (ure2 && typeof ure2.catch === "function") ure2.catch(function () {});
+          } else if (ure && typeof ure.catch === "function") ure.catch(function () {});
+        } catch (eUr) {}
       }
       if (waCtx && waBuf && (blocked || !audio || audio.readyState < 1)) {
         if (startWA()) return;
@@ -7329,42 +7400,24 @@
       userMuted = false;
       unlockSound();
     };
-    /* #11006 — the FIRST touch/click anywhere on the splash unlocks the blocked
-       intro sound (not only the 🔊 pill). pointerdown/touchstart give the
-       earliest gesture window; the click/touchend of that same tap retries
-       play() in case the WebView only accepts the later event. That trailing
-       event never skips the splash; a later tap, ✕ Skip, the 🔊 pill and
-       Esc/Enter keep working exactly as before. */
+    /* #11006/#12270/#12302 — the FIRST tap ANYWHERE on the splash unlocks the
+       blocked intro sound (not only the 🔊 pill) and keeps the splash open so
+       the full sound is heard; a later tap (after SAME_TAP_MS) or ✕ Skip /
+       Esc closes it.
+       REAL-iPHONE FIX (#12302): iOS only treats touchend / click as a valid
+       audio gesture. The old pointerdown/touchstart pre-call ran unlockSound()
+       too early (setting soundOn while the context was still suspended and
+       burning the first-tap window), so tapping anywhere played NOTHING while
+       the 🔊 소리 button worked 100%. Now only touchend / click drive the tap
+       and they run the EXACT same synchronous unlockSound() path as the button. */
     var SAME_TAP_MS = 450;
-    var firstTapClaimed = false, firstTapAt = 0, lastPlayTry = 0, lastOverlayAct = 0;
+    var firstTapClaimed = false, firstTapAt = 0, lastOverlayAct = 0;
     var isControlTarget = function (t) {
       if (!t) return false;
       if (t === soundBtn || t === skipBtn) return true;
       if (soundBtn && soundBtn.contains && soundBtn.contains(t)) return true;
       if (skipBtn && skipBtn.contains && skipBtn.contains(t)) return true;
       return false;
-    };
-    var claimUnlock = function (e, fromOverlay) {
-      if (done || userMuted) return false;
-      if (!audio && !waAvailable()) return false;
-      if (isControlTarget(e && e.target)) return false;
-      var now = introNow();
-      if (!firstTapClaimed) {
-        if (soundOn) return false; /* autoplay already playing → first tap skips as before */
-        firstTapClaimed = true;
-        firstTapAt = now;
-      } else if (now - firstTapAt > SAME_TAP_MS) {
-        return false; /* a later tap → normal skip */
-      }
-      if (!soundOn && unlockTries < 4) {
-        /* pointerdown + touchstart arrive together; the overlay (click/touchend)
-           retry of the same tap is never throttled so it always gets a chance. */
-        if (!fromOverlay && now - lastPlayTry < 60) return true;
-        unlockTries++;
-        lastPlayTry = now;
-        unlockSound();
-      }
-      return true;
     };
     var onOverlayAct = function (e) {
       if (done) return;
@@ -7373,7 +7426,16 @@
          (e.g. opening Data Center) straight after the user skipped the intro. */
       if (e && e.type === "touchend" && e.preventDefault) e.preventDefault();
       if (isControlTarget(e && e.target)) return;
-      if (claimUnlock(e, true)) return;
+      if (!soundOn && !userMuted && (audio || waAvailable())) {
+        var nowT = introNow();
+        if (!firstTapClaimed) { firstTapClaimed = true; firstTapAt = nowT; }
+        if (nowT - firstTapAt <= SAME_TAP_MS) {
+          /* same clean synchronous call as onSoundAct() (🔊 소리 button) */
+          if (!soundOn) unlockSound();
+          return;   /* keep the splash open — let the user hear the intro sound */
+        }
+        /* a later tap after the first-tap window → skip as before */
+      }
       var now = introNow();
       if (now - lastOverlayAct < 400) return;
       lastOverlayAct = now;
@@ -7387,13 +7449,8 @@
       var k = e && (e.key || e.keyCode);
       if (k === "Escape" || k === "Esc" || k === 27 || k === "Enter" || k === 13 || k === " " || k === "Spacebar" || k === 32) close(true);
     };
-    var onFirstGesture = function (e) {
-      if (done) return;
-      /* Only unlock here — never skip from a raw pointer/touch down. */
-      claimUnlock(e, false);
-    };
-    overlay.addEventListener("pointerdown", onFirstGesture);
-    overlay.addEventListener("touchstart", onFirstGesture);
+    /* #12302 — NO pointerdown/touchstart pre-unlock: only the gesture-ending
+       touchend / click (the same events the 🔊 button uses) unlock the sound. */
     overlay.addEventListener("click", onOverlayAct);
     overlay.addEventListener("touchend", onOverlayAct);
     if (soundBtn && soundBtn.addEventListener) {
@@ -7422,7 +7479,8 @@
         audioTime: audio ? Math.round(audio.currentTime * 100) / 100 : null,
         audioReadyState: audio ? audio.readyState : null,
         waReady: !!(waCtx && waBuf), waState: waCtx ? waCtx.state : null, waPlaying: !!waSrc,
-        firstTapClaimed: firstTapClaimed, unlockTries: unlockTries
+        firstTapClaimed: firstTapClaimed, unlockTries: unlockTries,
+        audioSession: (typeof navigator !== "undefined" && navigator && navigator.audioSession) ? navigator.audioSession.type : null
       };
     };
     return overlay;
