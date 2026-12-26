@@ -8727,6 +8727,8 @@
     GATE.videoStarted = false;
     try { if (GATE.video) GATE.video.style.display = "none"; } catch (e) {}
     try { if (GATE.poster) GATE.poster.hidden = false; } catch (e2) {}
+    /* no video → no sound to toggle (e.g. Pickle mini-app sandbox without .mp4) */
+    try { if (GATE.soundBtn) GATE.soundBtn.hidden = true; } catch (e3) {}
   }
   function showGateCard() {
     if (!GATE.el || GATE.cardShown) return;
