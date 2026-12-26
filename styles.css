@@ -34,6 +34,11 @@
   --font-mono: "IBM Plex Mono", "Noto Sans KR", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --home-gradient: linear-gradient(160deg, #0b1d3a 0%, #12325e 55%, #0a3d34 100%);
   --light-gradient: linear-gradient(160deg, #fbf7ea 0%, #eef4ee 55%, #e4efe6 100%);
+  /* sw v17 (IMG_8218) — one seamless dark-Home backdrop shared by html.home-dark-bg
+     and .home-shell (vertical, navy top #0c203f → flat navy bottom #07162b from 90%).
+     Flat bottom = any iOS 100dvh / safe-area-inset-bottom strip under the shell
+     matches the gradient's own tail pixel-for-pixel (no teal → navy horizontal seam). */
+  --home-dark-bg: linear-gradient(180deg, #0c203f 0%, #0c203f 8%, #0f2a4f 26%, #12325e 42%, #0e2848 57%, #0a2039 71%, #081b2e 82%, #07162b 90%, #07162b 100%);
 }
 
 * { box-sizing: border-box; }
@@ -306,13 +311,22 @@ html.zoom-lock, html.zoom-lock body { overflow: hidden; overscroll-behavior: non
 
 /* ── home / search ────────────────────────────────────────────── */
 .home-shell {
+  /* sw v17 (IMG_8218): same --home-dark-bg as html.home-dark-bg, min-height covers
+     the bottom safe area so the gradient runs through the home indicator. */
   min-height: 100vh; min-height: 100dvh;
-  background: var(--home-gradient);
+  min-height: calc(100dvh + env(safe-area-inset-bottom, 0px));
+  background-color: #07162b;
+  background-image: var(--home-dark-bg);
+  background-repeat: no-repeat;
+  background-size: 100% 100%;
   color: #fff;
   transition: background .15s ease;
 }
 .home-shell.light {
-  background: var(--light-gradient);
+  background-color: #fbf7ea;
+  background-image: var(--light-gradient);
+  background-repeat: no-repeat;
+  background-size: 100% 100%;
   color: var(--text);
 }
 .home-shell .page { max-width: 780px; }
@@ -2666,12 +2680,16 @@ html.intro-reveal #app { opacity: 1; transform: scale(1); transition: opacity .5
    share the dark navy edges (#0c203f top → #07162b bottom) and the browser
    theme-color follows the active screen. Light pages keep #eef3ee. */
 html.home-dark-bg {
-  background-color: #0c203f;
-  background-image: linear-gradient(180deg, #0c203f 0%, #092526 55%, #07162b 100%);
+  /* sw v17 (IMG_8218): identical gradient + #07162b fallback as .home-shell, so
+     the strip below the shell (iOS dvh) is the same navy with zero seam. */
+  background-color: #07162b;
+  background-image: var(--home-dark-bg);
   background-attachment: fixed;
   background-repeat: no-repeat;
   background-size: 100% 100%;
   overscroll-behavior-y: none;
+  min-height: 100vh; min-height: 100dvh;
+  min-height: calc(100dvh + env(safe-area-inset-bottom, 0px));
 }
 html.home-dark-bg body { background: transparent; }
 

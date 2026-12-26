@@ -4,8 +4,8 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v16"; /* v16 (#12914/#12927/#12932/#12998/#13010): Owner-only 화면 문구 수정 expanded to ALL editor form labels & section headers (온도 설정 · 시간 설정 · 압력 · 노즐 · 설비 · 기본 정보 · 결재 · 개정; 14 → 49 labels, still label_patch:ko synced, per-label & all 기본값 복원); Owner-only Custom Table Builder (+ 새 표 pill next to ✏️ 편집 on Detail/Sheet/Check views and a card in Data Center → 백업 · 관리: create/edit/delete/reset custom tables, title, location P1/P2/Detail, scope 이 품목만/전체 공통, rows 1–12 × cols 1–6, header row + header colour, live preview, custom_tbl: prefix in BACKUP_PREFIXES, esc()-escaped, scaled to stay on ONE A4 landscape page); #12998 (IMG_8214) every mold-choice panel (Aa0 / 55499-S2AA0 too) uses the exact same compact number-only chips as 2520431 — no car-name hint text inside the buttons, no .has-hints wide stretch (1 → id 28 / 2 → id 106 intact); #13010 (IMG_8215) crisp circular ✕ clear button inside the Home search box right edge (hidden when empty; clears the query, resets the mold panel, keeps focus). */
-/* previous: shinsung-pwa-v15 */
+var CACHE_NAME = "shinsung-pwa-v17"; /* v17 (#13062 / #13067, IMG_8218): dark Home background is now ONE seamless vertical navy gradient (--home-dark-bg: #0c203f top → #12325e mid → #0a2039 → #081b2e → flat #07162b from 90%) shared pixel-for-pixel by html.home-dark-bg and .home-shell (background-color #07162b fallback; min-height calc(100dvh + env(safe-area-inset-bottom))), so the greenish-teal edge (#0a3d34/#092526) and the solid dark-navy strip (old #0c203f html background-color) at the bottom / iPhone Home indicator no longer meet in a sharp horizontal two-tone seam. */
+/* previous: shinsung-pwa-v16 */
 var PRECACHE = [
   "./",
   "index.html",
