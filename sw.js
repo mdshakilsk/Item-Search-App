@@ -4,8 +4,8 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v19"; /* v19 (#13506): login-gate layout polish — the looping intro video stays dead-center in the full viewport on portrait iPhone (object-fit: contain, centered) and PC (object-fit: cover), and after 5.0 s the frosted-glass Company Login card pops up in the DEAD CENTER of the screen (scale .94 → 1 + fade, backdrop blur 18px, max-height 100dvh - 40px scroll) floating directly over the still-looping video; 🔊 sound toggle stays top-right under the safe area. */
-/* previous: shinsung-pwa-v18 (#13181 / #13223 / #13226 / #13208 / #13213 / #13252 / #13385 / #13397): 30 s HD login-gate video + inline poster fallback + 5 s Company Login card (appLogin, salted SHA-256) → Home; Master-PIN-only Data Center; ZERO editing outside Data Center; SHIN-AI multilingual chat box; glossy 3D orange S logo + 83% icons. */
+var CACHE_NAME = "shinsung-pwa-v20"; /* v20 (#13602/#13605/#13627/#13639/#13651): dual full-screen login-gate video — portrait phones load intro_v20_mobile.mp4 (720×1280 9:16, 30.0 s, crisp CRF 22, Gemini sparkles removed, same intro_v18 soundtrack) with object-fit: cover; landscape desktop/PC keeps intro_v18.mp4 (1280×720 16:9) with cover; clean orientation-aware swap while the gate is open; compact frosted login card min(82vw, 296px) appears dead-center after 6.0 s; login-gate 제목/문구에서 '회사' 제거 (all 21 packs); Range/206 pass-through covers both .mp4 files. */
+/* previous: shinsung-pwa-v19 (#13506): dead-center video gate + centered frosted login popup at 5.0 s. v18 (#13181/#13223/#13226/#13208/#13213/#13252/#13385/#13397): 30 s HD login-gate video + inline poster fallback; Master-PIN-only Data Center; ZERO editing outside Data Center; SHIN-AI multilingual chat box; glossy 3D orange S logo + 83% icons. */
 var PRECACHE = [
   "./",
   "index.html",
@@ -17,6 +17,8 @@ var PRECACHE = [
   "icon-512.png",
   "intro_v18.mp4",
   "intro_v18_poster.jpg",
+  "intro_v20_mobile.mp4",
+  "intro_v20_mobile_poster.jpg",
   "shin_ai_mascot.jpg",
   "data/seed.js",
   "data/images.js",

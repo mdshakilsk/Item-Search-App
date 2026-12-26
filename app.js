@@ -8624,27 +8624,29 @@
   }
 
   /* ═══════════════════════════════════════════════════════════════
-     LOGIN GATE — sw v18 (#13181 / #13223 / #13226)
-     • The user's 30s HD clip (aaittem-saarc/intro_v18.mp4, Gemini sparkles
-       removed, H.264 +faststart + AAC) plays FULL-SCREEN, looping forever,
+     LOGIN GATE — sw v20 (#13602 / #13605 / #13627 / #13639 / #13651)
+     • Portrait phones play intro_v20_mobile.mp4 (9:16 full-screen cover) and
+       landscape desktop/PC plays intro_v18.mp4 (16:9 cover), both looping forever;
        muted + playsinline + autoplay, with a small circular 🔊 toggle.
-     • After 5.0 s a dark frosted-glass Company Login card fades in over the
+     • After 6.0 s a compact dark frosted-glass Login card fades in over the
        looping video (Company ID + Password + optional name/device label so
        the Owner's 접속 기록 shows who logged in). Until a valid ID + Password
        is submitted the video never stops — there is no skip / auto-dismiss.
      • First time (no appLogin hash in shinsung_auth_config.json yet): the card
-       becomes 최초 설정 → create the shared Company ID + Password (salted
+       becomes 최초 설정 → create the shared ID + Password (salted
        SHA-256 hashes, synced to every device through Firebase).
      • On success the gate cross-dissolves straight into the Home screen.
      • Pickle's sandboxed WebView fallback: an inline data:image poster
        (window.__SHINSUNG_INTRO_POSTER__ in data/intro.js) replaces the video
        if the relative .mp4 path cannot start.
      ═══════════════════════════════════════════════════════════════ */
-  var GATE_VIDEO_FALLBACK = "intro_v18.mp4";
+  var GATE_VIDEO_FALLBACK = "intro_v18.mp4";          /* desktop / landscape 16:9 */
   var GATE_POSTER_FALLBACK = "intro_v18_poster.jpg";
-  var GATE_CARD_DELAY_MS = 5000;   /* the login card fades in after 5.0 s */
+  var GATE_VIDEO_MOBILE = "intro_v20_mobile.mp4";     /* portrait phone 9:16 */
+  var GATE_POSTER_MOBILE = "intro_v20_mobile_poster.jpg";
+  var GATE_CARD_DELAY_MS = 6000;   /* sw v20 — the login card fades in after 6.0 s */
   var GATE_FADE_MS = 650;
-  var GATE = { el: null, video: null, card: null, soundBtn: null, poster: null, timer: null, muted: true, cardShown: false, leaving: false, mode: "", idVal: "", videoStarted: false };
+  var GATE = { el: null, video: null, card: null, soundBtn: null, poster: null, timer: null, muted: true, cardShown: false, leaving: false, mode: "", idVal: "", videoStarted: false, mqBound: false };
   var introAudioRef = null;
   var introSoundRef = null;
 
@@ -8672,13 +8674,94 @@
       }
     } catch (eAS) {}
   }
+  function gateIsPortrait() {
+    try {
+      if (window.matchMedia) {
+        var mq = window.matchMedia("(orientation: portrait)");
+        if (mq) return !!mq.matches;
+      }
+    } catch (e) {}
+    return (window.innerHeight || 0) > (window.innerWidth || 0);
+  }
   function gateVideoSrc() {
-    try { var v = window.__SHINSUNG_INTRO_VIDEO__; if (typeof v === "string" && v) return v; } catch (e) {}
-    return GATE_VIDEO_FALLBACK;
+    var port = gateIsPortrait();
+    try {
+      var v = port ? window.__SHINSUNG_INTRO_VIDEO_PORTRAIT__ : window.__SHINSUNG_INTRO_VIDEO_LANDSCAPE__;
+      if (typeof v === "string" && v) return v;
+    } catch (e) {}
+    return port ? GATE_VIDEO_MOBILE : GATE_VIDEO_FALLBACK;
   }
   function gatePosterSrc() {
-    try { var p = window.__SHINSUNG_INTRO_POSTER__; if (typeof p === "string" && p.indexOf("data:image/") === 0) return p; } catch (e) {}
-    return GATE_POSTER_FALLBACK;
+    return gateIsPortrait() ? GATE_POSTER_MOBILE : GATE_POSTER_FALLBACK;
+  }
+  function gateInlinePosterSrc() {
+    var port = gateIsPortrait();
+    try {
+      var p = port ? window.__SHINSUNG_INTRO_POSTER_MOBILE__ : window.__SHINSUNG_INTRO_POSTER__;
+      if (typeof p === "string" && p.indexOf("data:image/") === 0) return p;
+    } catch (e) {}
+    if (port) {
+      try {
+        var p2 = window.__SHINSUNG_INTRO_POSTER__;
+        if (typeof p2 === "string" && p2.indexOf("data:image/") === 0) return p2;
+      } catch (e2) {}
+    }
+    return "";
+  }
+  function gateSwapMedia(src, pSrc) {
+    var v = GATE.video;
+    if (!v) return;
+    var cur = "";
+    try {
+      var sEl0 = v.querySelector ? v.querySelector("source") : null;
+      cur = sEl0 ? (sEl0.getAttribute("src") || "") : (v.getAttribute("src") || "");
+    } catch (e0) {}
+    if (GATE.poster) {
+      try { GATE.poster.dataset.inline = ""; } catch (eP0) {}
+      try { GATE.poster.src = pSrc; } catch (eP1) {}
+    }
+    if (cur === src) {
+      try { v.setAttribute("poster", pSrc); } catch (eP2) {}
+      return;
+    }
+    var tPrev = 0;
+    try { tPrev = v.currentTime || 0; } catch (e1) {}
+    GATE.videoStarted = false;
+    try { v.pause(); } catch (e2) {}
+    try { v.style.display = ""; } catch (e3) {}
+    try { if (GATE.poster) GATE.poster.hidden = true; } catch (e4) {}
+    try { if (GATE.soundBtn) GATE.soundBtn.hidden = false; } catch (e5) {}
+    try { v.setAttribute("poster", pSrc); } catch (e6) {}
+    var sEl = v.querySelector ? v.querySelector("source") : null;
+    if (sEl) sEl.setAttribute("src", src); else v.setAttribute("src", src);
+    try { v.muted = GATE.muted; } catch (e7) {}
+    var onMeta = function () {
+      try { v.removeEventListener("loadedmetadata", onMeta); } catch (e8) {}
+      try { if (tPrev > 0 && isFinite(v.duration) && tPrev < v.duration - 0.05) v.currentTime = tPrev; } catch (e9) {}
+      try { var pr = v.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (e10) {}
+    };
+    try { v.addEventListener("loadedmetadata", onMeta); } catch (e11) {}
+    try { v.load(); } catch (e12) {}
+    try { var p1 = v.play(); if (p1 && p1.catch) p1.catch(function () {}); } catch (e13) {}
+    try {
+      setTimeout(function () { if (GATE.el && GATE.video === v && !GATE.videoStarted) showGatePoster(); }, 2400);
+    } catch (e14) {}
+  }
+  function syncGateMedia() {
+    if (!GATE.el || GATE.leaving) return;
+    gateSwapMedia(gateVideoSrc(), gatePosterSrc());
+  }
+  function attachGateOrientationWatch() {
+    if (GATE.mqBound) return;
+    GATE.mqBound = true;
+    try {
+      var mq = window.matchMedia ? window.matchMedia("(orientation: portrait)") : null;
+      if (mq) {
+        if (mq.addEventListener) mq.addEventListener("change", syncGateMedia);
+        else if (mq.addListener) mq.addListener(syncGateMedia);
+      }
+      window.addEventListener("resize", syncGateMedia);
+    } catch (e) {}
   }
   function introArtSrc() { return gatePosterSrc(); }
   function introAudioSrc() { return ""; }
@@ -8790,6 +8873,14 @@
     GATE.card = el.querySelector("#gate-card");
     GATE.soundBtn = el.querySelector("#gate-sound");
     GATE.poster = el.querySelector("#gate-poster");
+    try {
+      GATE.poster.addEventListener("error", function () {
+        if (!GATE.poster || GATE.poster.dataset.inline === "1") return;
+        var ip = gateInlinePosterSrc();
+        if (ip) { GATE.poster.dataset.inline = "1"; GATE.poster.src = ip; }
+      });
+    } catch (ePoster) {}
+    attachGateOrientationWatch();
     var root = document.documentElement;
     if (root && root.classList && root.classList.add) root.classList.add("gate-lock");
     introEnablePlaybackSession();
@@ -8797,6 +8888,7 @@
     if (v) {
       try { v.muted = true; } catch (eM) {}
       v.addEventListener("loadeddata", function () { GATE.videoStarted = true; });
+      v.addEventListener("playing", function () { GATE.videoStarted = true; });
       v.addEventListener("error", showGatePoster);
       var srcEl = v.querySelector ? v.querySelector("source") : null;
       if (srcEl) srcEl.addEventListener("error", showGatePoster);
