@@ -4,7 +4,7 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v10"; /* #12247/#12270/#12302: iPhone Dynamic Island zoom-overlay header safe-area fix (Row 1 code | 🔄 | 인쇄 | ✕ always below env(safe-area-inset-top) + tab-the-dark-backdrop close); iPhone Silent Mode audioSession=playback + tap-anywhere intro sound on touchend/click only */
+var CACHE_NAME = "shinsung-pwa-v11"; /* #12247/#12270/#12302 (v10) + v11: zoom overlay premium spacing — deeper navy backdrop rgba(6,13,24,.94)+blur (no bleed), Row 1 airy below the Dynamic Island (inset+26px), Row 2 (− 100% + 맞춤 [+ badge]) moved to the bottom thumb-zone above env(safe-area-inset-bottom), sheet centred between, 300% zoom keeps Row 1 locked (zoom-lock + containment); #12369 Page 1 가황/온도 · 금형실/측온도 equal-size bold + editor cond/injps grid bounded at 390px; #12366 iPhone status-bar solid mask #sa-top-mask (safe-area-inset-top, theme colour, off behind intro/zoom/modal) */
 var PRECACHE = [
   "./",
   "index.html",

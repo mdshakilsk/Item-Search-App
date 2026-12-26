@@ -20,6 +20,9 @@
 </head>
 <body>
   <div id="app"></div>
+  <!-- v11 (#12366) — solid iPhone status-bar mask (height = safe-area-inset-top) so
+       scrolled content never turns into a foggy translucent blur behind the clock -->
+  <div id="sa-top-mask" class="sa-top-mask" aria-hidden="true"></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <div id="modal-root"></div>
   <div id="zoom-root"></div>

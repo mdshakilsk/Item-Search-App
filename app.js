@@ -212,9 +212,10 @@
       '<p class="lang-note">' + bi("lang.note") + '</p>' +
       '<div class="lang-list" role="listbox" aria-label="' + attr(K("lang.title")) + '">' + rows + '</div></div></div>';
     var bd = $("#lang-backdrop");
-    if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "lang-backdrop") root.innerHTML = ""; });
+    if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "lang-backdrop") { root.innerHTML = ""; updateTopMask(); } });
+    updateTopMask();
   }
-  function closeLangSheet() { var root = $("#modal-root"); if (root) root.innerHTML = ""; }
+  function closeLangSheet() { var root = $("#modal-root"); if (root) root.innerHTML = ""; updateTopMask(); }
   function pickLang(code) {
     if (!PACKS[code]) return;
     uiLang = code;
@@ -2276,14 +2277,53 @@
       '<div class="modal-body">' + opts.bodyHtml + '</div>' +
       '<div class="modal-actions"><button type="button" class="btn btn-ghost" id="modal-cancel">' + esc(opts.cancelLabel || biText("dc.cancel")) + '</button>' +
       '<button type="button" class="btn btn-gold" id="modal-confirm">' + esc(opts.confirmLabel || biText("dc.ok")) + '</button></div></div></div>';
-    var close = function () { root.innerHTML = ""; };
+    var close = function () { root.innerHTML = ""; updateTopMask(); };
     $("#modal-cancel").addEventListener("click", close);
     $("#modal-confirm").addEventListener("click", function () { close(); opts.onConfirm(); });
     $("#modal-backdrop").addEventListener("click", function (e) { if (e.target.id === "modal-backdrop") close(); });
+    updateTopMask();
     $("#modal-confirm").focus();
   }
 
-  function closeZoom() { var z = $("#zoom-root"); if (z) z.innerHTML = ""; }
+  /* v11 (#12366 / IMG_8195) — iPhone standalone/PWA top status-bar mask.
+     The fixed #sa-top-mask strip (height env(safe-area-inset-top)) paints the
+     ACTIVE view's own background so scrolled content never shows as a foggy
+     translucent blur behind the clock / Dynamic Island. It stays transparent
+     behind the intro splash, an open zoom overlay (#zoom-root) and modal
+     dialogs — those paint their own full-screen surface. */
+  function updateTopMask() {
+    var m = $("#sa-top-mask");
+    if (!m) return;
+    var base = "sa-top-mask";
+    var zoomEl = $("#zoom-root");
+    var zoomOpen = !!(zoomEl && String(zoomEl.innerHTML || "").replace(/\s+/g, "") !== "");
+    var mr = $("#modal-root");
+    var modalOpen = !!(mr && String(mr.innerHTML || "").indexOf("modal-backdrop") >= 0);
+    var intro = null;
+    try { intro = document.querySelector ? document.querySelector("#intro-splash") : null; } catch (eI) {}
+    if (zoomOpen || modalOpen || intro) { m.className = base + " is-off"; return; }
+    var hs = $("#home-shell");
+    if (hs && hs.className != null && String(hs.className).indexOf("home-shell") >= 0) {
+      var light = false;
+      try { light = !!(hs.classList && hs.classList.contains && hs.classList.contains("light")); } catch (eL) {}
+      m.className = base + (light ? " is-home-light" : " is-home-dark");
+      return;
+    }
+    m.className = base + " is-light";
+  }
+  function setZoomLock(on) {
+    try {
+      var de = document.documentElement;
+      if (!de || !de.classList) return;
+      if (on && de.classList.add) de.classList.add("zoom-lock");
+      if (!on && de.classList.remove) de.classList.remove("zoom-lock");
+    } catch (eZ) {}
+  }
+  function closeZoom() {
+    var z = $("#zoom-root"); if (z) z.innerHTML = "";
+    setZoomLock(false);
+    updateTopMask();
+  }
   /* #12247 — tap the dark backdrop OUTSIDE the sheet (the overlay itself, the
      empty space around a fitted sheet, or the zoom body) to close the zoom
      overlay. Taps on the sheet, the top bar or the zoom toolbar never close
@@ -2313,6 +2353,8 @@
       '<div class="zoom-body"><img src="' + attr(src) + '" alt="' + attr(biText("detail.zoomAlt", { code: code })) + '"></div></div>';
     var bd = $("#photo-zoom");
     if (bd) bd.addEventListener("click", function (e) { if (e.target.id === "photo-zoom") closeZoom(); });
+    setZoomLock(true);
+    updateTopMask();
   }
 
   /* ── navigation ───────────────────────────────────────────────── */
@@ -3398,7 +3440,7 @@
             '<td colspan="2">' + lbl("항 목", "sl.item") + '</td><td>' + lbl("관 리 기 준", "sl.standard") + '</td><td>' + lbl("준 수 방 안", "sl.method") + '</td>' +
             '<td>' + lbl("항 목", "sl.item") + '</td><td colspan="2">' + lbl("관 리 기 준", "sl.standard") + '</td><td>' + lbl("준 수 방 안", "sl.method") + '</td></tr>' +
 
-          '<tr class="p1-mr1"><td rowspan="2" class="p1-item-name">' + lbl("가황", null, "p1-lines") + '<span class="p1-sub">온도</span>' + p1Sub("sl.heatTemp") + '</td>' +
+          '<tr class="p1-mr1"><td rowspan="2" class="p1-item-name">' + lbl("가황", null, "p1-lines") + '<span class="p1-sub p1-word2">온도</span>' + p1Sub("sl.heatTemp") + '</td>' +
             '<td class="p1-bg-yellow">' + lbl("상금형", "sl.upperMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("heatUpper"))) + '</td>' +
             '<td rowspan="2">' + methodHtmlP1(val("heatMethod")) + '</td>' +
             '<td rowspan="4" class="p1-item-name">' + lbl("사출계량치(참고치)", "sl.meterTotal") + '</td>' +
@@ -3406,7 +3448,7 @@
           '<tr class="p1-mr2"><td class="p1-bg-cyan">' + lbl("하금형", "sl.lowerMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("heatLower"))) + '</td>' +
             '<td colspan="2" class="p1-val">' + esc(val("meter1")) + '</td></tr>' +
 
-          '<tr class="p1-mr3"><td rowspan="2" class="p1-item-name">' + lbl("금형실", null, "p1-lines") + '<span class="p1-sub">측온도</span>' + p1Sub("sl.moldTemp") + '</td>' +
+          '<tr class="p1-mr3"><td rowspan="2" class="p1-item-name">' + lbl("금형실", null, "p1-lines") + '<span class="p1-sub p1-word2">측온도</span>' + p1Sub("sl.moldTemp") + '</td>' +
             '<td class="p1-bg-yellow">' + lbl("상금형", "sl.upperMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("moldTempUpper"))) + '</td>' +
             '<td rowspan="2">' + methodHtmlP1(val("moldTempMethod")) + '</td>' +
             '<td colspan="2" class="p1-val">' + esc(val("meter2")) + '</td></tr>' +
@@ -3698,6 +3740,9 @@
   var A4_CANVAS_W = 1122;
   var A4_CANVAS_H = 794;
   var A4_PAIR_GAP = 24; /* dark gap between Page 1 and Page 2 in the overlay */
+  /* v11 (#12500) — breathing gutter (top/bottom) inside the overlay fit so the
+     fitted A4 sheet never touches Row 1 or the bottom Row 2 thumb toolbar. */
+  var A4_OVERLAY_GUTTER_Y = 8;
   function stdSheetWrapHtml(innerHtml, scope) {
     return '<div class="a4-stage" id="a4-stage-' + scope + '">' +
       '<div class="a4-sheet-fit std-container" id="a4-sheet-' + scope + '">' + innerHtml + '</div></div>';
@@ -3733,7 +3778,7 @@
     if (scope === "overlay") {
       /* 맞춤 / 100%: fit the whole 1122×794 A4 inside the free screen area. */
       var byW = vw > 0 ? vw / A4_CANVAS_W : 0;
-      var byH = vh > 0 ? vh / A4_CANVAS_H : 0;
+      var byH = vh > 0 ? Math.max(0, vh - A4_OVERLAY_GUTTER_Y * 2) / A4_CANVAS_H : 0;
       if (byW > 0 && byH > 0) fitS = Math.min(byW, byH);
       else fitS = byW || byH || 1;
     } else {
@@ -3908,6 +3953,9 @@
     state.stdZoom.overlay = 1;
     /* #12048 — 2 slim rows: (1) code | 🔄 | 조건표 인쇄 | ✕  (2) − 100% + 맞춤.
        #12021 — ONLY Page 1 (성형조건표 is never stacked with 체크시트). */
+    /* v11 (#12500) — Row 1 (fixed code | 🔄 | 인쇄 | ✕) airy below the
+       Dynamic Island; the sheet scroll area takes the middle; Row 2
+       (− 100% + 맞춤) is the LAST child → bottom thumb-zone toolbar. */
     z.innerHTML = '<div class="zoom-backdrop no-print" id="std-zoom" data-zoom-kind="p1">' +
       '<div class="zoom-top zoom-top-slim"><span class="mono bold zoom-code">' + esc(ctx.item.code) + '</span>' +
         '<div class="zoom-top-actions">' +
@@ -3916,14 +3964,17 @@
           '<button type="button" class="zoom-x" data-action="close-zoom" aria-label="' + attr(biText("detail.zoomCloseAria")) + '" title="' + attr(K("detail.zoomClose")) + '">✕</button>' +
         '</div>' +
       '</div>' +
-      '<div class="zoom-body a4-body">' + stdZoomToolbarHtml("overlay") +
+      '<div class="zoom-body a4-body">' +
         '<div class="a4-scroll" id="a4-scroll-overlay">' + stdSheetWrapHtml(inner, "overlay") + '</div>' +
+        stdZoomToolbarHtml("overlay") +
       '</div></div>';
     var bd = $("#std-zoom");
     bindZoomBackdropClose(bd);
     bindStdZoomButtons();
     bindA4Zoom("overlay");
     applyStdZoom("overlay");
+    setZoomLock(true);
+    updateTopMask();
     /* WebViews sometimes report 0×0 on the first synchronous layout pass:
        re-measure on the next frame so 맞춤 always fits the real screen. */
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(function () { applyStdZoom("overlay"); });
@@ -3949,8 +4000,9 @@
           '<button type="button" class="zoom-x" data-action="close-zoom" aria-label="' + attr(biText("detail.zoomCloseAria")) + '" title="' + attr(K("detail.zoomClose")) + '">✕</button>' +
         '</div>' +
       '</div>' +
-      '<div class="zoom-body a4-body">' + stdZoomToolbarHtml("overlay", { badgeHtml: chkOverlayBadgeHtml(id, m) }) +
+      '<div class="zoom-body a4-body">' +
         '<div class="a4-scroll" id="a4-scroll-overlay"><div class="a4-stage" id="a4-stage-overlay"><div class="a4-sheet-fit std-container" id="a4-sheet-overlay" data-pages="1"><div class="chk-sheet" id="chk-sheet-overlay">' + ctx.html + '</div></div></div></div>' +
+        stdZoomToolbarHtml("overlay", { badgeHtml: chkOverlayBadgeHtml(id, m) }) +
       '</div></div>';
     var bd = $("#std-zoom");
     bindZoomBackdropClose(bd);
@@ -3959,6 +4011,8 @@
     bindStdZoomButtons();
     bindA4Zoom("overlay");
     applyStdZoom("overlay");
+    setZoomLock(true);
+    updateTopMask();
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(function () { applyStdZoom("overlay"); });
     setTimeout(function () { if ($("#a4-scroll-overlay")) applyStdZoom("overlay"); }, 60);
   }
@@ -7018,6 +7072,7 @@
       case "newCustom": renderNewCustomItem(); break;
       default: renderHome();
     }
+    updateTopMask();
   }
 
   /* 2026-12-26 #11632/#11649/#11661/#11702/#11714 — startup splash with the user's OWN
@@ -7147,6 +7202,7 @@
       '<button type="button" id="intro-skip" class="intro-skip" aria-label="' + attr(biText("intro.skip")) + '">✕ ' + esc(introSkipLabel()) + '</button>' +
       '</div>';
     host.appendChild(overlay);
+    updateTopMask();
     var root = document.documentElement;
     if (root && root.classList) root.classList.add("intro-lock");
     var art = overlay.querySelector ? overlay.querySelector("#intro-art") : null;
@@ -7303,6 +7359,7 @@
       setTimeout(function () {
         if (overlay.parentNode && overlay.parentNode.removeChild) overlay.parentNode.removeChild(overlay);
         if (root && root.classList && root.classList.remove) root.classList.remove("intro-reveal");
+        updateTopMask();
       }, INTRO_FADE_MS);
     };
     var tryPlay = function () {
