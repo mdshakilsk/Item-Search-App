@@ -4,8 +4,8 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v17"; /* v17 (#13062 / #13067, IMG_8218): dark Home background is now ONE seamless vertical navy gradient (--home-dark-bg: #0c203f top → #12325e mid → #0a2039 → #081b2e → flat #07162b from 90%) shared pixel-for-pixel by html.home-dark-bg and .home-shell (background-color #07162b fallback; min-height calc(100dvh + env(safe-area-inset-bottom))), so the greenish-teal edge (#0a3d34/#092526) and the solid dark-navy strip (old #0c203f html background-color) at the bottom / iPhone Home indicator no longer meet in a sharp horizontal two-tone seam. */
-/* previous: shinsung-pwa-v16 */
+var CACHE_NAME = "shinsung-pwa-v18"; /* v18 (#13181 / #13223 / #13226 / #13208 / #13213 / #13252 / #13385 / #13397): 30 s HD login-gate video (intro_v18.mp4, Gemini sparkles removed) + inline poster fallback + 5 s Company Login card (shared Company ID + Password in shinsung_auth_config.json → appLogin, salted SHA-256) → Home; Data Center locked only by the Owner Master PIN (4-digit Edit PIN removed); ZERO editing outside Data Center; Owner-only 접속 기록 records app_login; built-in SHIN-AI multilingual chat box (21 languages + auto-detect) with mascot button, Data-Center-only confirmed edits (chat_edit log) and optional free Gemini API key slot; glossy 3D orange S Home logo (bright + glow) + app icons zoomed to 83% width. */
+/* previous: shinsung-pwa-v17 */
 var PRECACHE = [
   "./",
   "index.html",
@@ -15,7 +15,9 @@ var PRECACHE = [
   "icon-180.png",
   "icon-192.png",
   "icon-512.png",
-  "intro.webp",
+  "intro_v18.mp4",
+  "intro_v18_poster.jpg",
+  "shin_ai_mascot.jpg",
   "data/seed.js",
   "data/images.js",
   "data/mold_images.js",
@@ -53,9 +55,18 @@ self.addEventListener("fetch", function (e) {
      it must never be cached or answered from the offline shell. */
   if (url.hostname === "firebasedatabase.app" || /(^|\.)firebasedatabase\.app$/i.test(url.hostname)) return;
   if (url.origin !== self.location.origin) return;
+  /* v18 (#13181) — the 30 s intro video: iOS Safari sends HTTP Range requests
+     (206 Partial Content). NEVER intercept / cache those: let the browser talk
+     to the network directly so <video> seeking / looping never breaks. */
+  var isVideo = /\.(mp4|webm|mov)$/i.test(url.pathname);
+  var isRange = false;
+  try { isRange = !!req.headers.get("range"); } catch (eR) { isRange = false; }
+  if (isVideo && isRange) return;
   e.respondWith(
     fetch(req).then(function (res) {
-      if (res && res.ok) {
+      /* Only full 200 responses are cached — a 206 partial or an opaque /
+         error response must never poison the cache. */
+      if (res && res.status === 200) {
         var copy = res.clone();
         caches.open(CACHE_NAME).then(function (cache) {
           cache.put(req, copy).catch(function () {});

@@ -231,6 +231,8 @@
     closeLangSheet();
     try { document.documentElement.setAttribute("lang", code); } catch (e) {}
     var y = window.pageYOffset || 0;
+    try { aiRefreshLabels(); } catch (eAiL) {}
+    if (GATE.el && GATE.card) renderGateCard(true);
     render();
     try { if (window.scrollTo) window.scrollTo(0, y); } catch (e) {}
   }
@@ -325,51 +327,71 @@
   }
 
   /* ═══════════════════════════════════════════════════════════════
-     ACCESS CONTROL — 3-tier PIN gate + owner-only access log (#11198)
-     • Public: search / detail / zoom / print — zero PIN.
-     • Editor PIN (4 digits): Data Center editing + backup files.
-     • Master PIN (4–8 digits): everything + access log / PINs / reset.
-     PINs are stored ONLY as salted SHA-256 hashes; no plaintext PIN is
-     ever written to localStorage, Firebase or the page source.
+     ACCESS CONTROL (sw v18, #13181 / #13223 / #13226)
+     • App login: ONE shared Company ID + Password, stored only as salted
+       SHA-256 hashes in Firebase shinsung_auth_config.json → appLogin.
+       (no plaintext ID/password in localStorage, Firebase or the source)
+     • Data Center: Owner Master PIN only (4–8 digits → masterHash).
+       The old 4-digit Edit PIN tier is gone.
+     • 접속 기록 stays 100 % Owner-only inside Data Center.
      ═══════════════════════════════════════════════════════════════ */
   var AUTH_CFG_KEY = "__shinsung_auth_config_v1";
   var DEVICE_NAME_KEY = "__shinsung_device_name_v1";
+  var LOGIN_USER_KEY = "__shinsung_login_user_v1";
+  var GEMINI_KEY_LOCAL = "__shinsung_gemini_key_v1";
+  var GEMINI_SYNC_KEY = "ai_cfg:gemini";
   var AUTH = {
     config: null,
     checking: false,
     resolved: false,
-    sessionRole: null,
-    gateError: "",
-    setupError: "",
-    setupBusy: false,
-    unlockBusy: false,
+    sessionRole: null,      /* "owner" once the Master PIN is unlocked */
+    appLoggedIn: false,     /* in-memory only: company login done in THIS open */
+    loginUser: "",
+    gateError: "", setupError: "", loginError: "", loginSetupError: "", appMsg: "",
+    setupBusy: false, unlockBusy: false, loginBusy: false,
     resolveToken: 0
   };
   var LOG_UI = { entries: [], loading: false, loaded: false };
 
-  function authConfigValid(c) {
-    return !!(c && typeof c === "object" &&
-      typeof c.salt === "string" && c.salt.length >= 8 &&
-      typeof c.masterHash === "string" && c.masterHash.length === 64 &&
-      typeof c.editHash === "string" && c.editHash.length === 64 &&
-      isFinite(Number(c.updatedAt)) && Number(c.updatedAt) > 0);
+  function authAppLoginValid(a) {
+    return !!(a && typeof a === "object" &&
+      typeof a.salt === "string" && a.salt.length >= 8 &&
+      typeof a.idHash === "string" && a.idHash.length === 64 &&
+      typeof a.passHash === "string" && a.passHash.length === 64);
   }
+  /* Accepts the legacy {salt, masterHash, editHash} config untouched and the
+     new {salt, masterHash, appLogin} one; ownerHash is treated as masterHash. */
+  function authNormalize(c) {
+    if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+    var out = {};
+    if (typeof c.salt === "string") out.salt = c.salt;
+    var mh = (typeof c.masterHash === "string" && c.masterHash) ? c.masterHash
+           : ((typeof c.ownerHash === "string" && c.ownerHash) ? c.ownerHash : "");
+    if (mh) out.masterHash = mh;
+    /* legacy 4-digit Edit PIN hash — no longer used, kept untouched so old
+       configs and older phones round-trip without losing anything */
+    if (typeof c.editHash === "string" && c.editHash.length === 64) out.editHash = c.editHash;
+    if (authAppLoginValid(c.appLogin)) out.appLogin = { salt: c.appLogin.salt, idHash: c.appLogin.idHash, passHash: c.appLogin.passHash };
+    out.updatedAt = Number(c.updatedAt) || 0;
+    if (!(out.updatedAt > 0)) return null;
+    var hasMaster = !!(out.masterHash && out.masterHash.length === 64 && typeof out.salt === "string" && out.salt.length >= 8);
+    if (out.masterHash && !hasMaster) return null;
+    if (!hasMaster && !out.appLogin) return null;
+    return out;
+  }
+  function authConfigValid(c) { return !!authNormalize(c); }
   function authReadLocal() {
     var raw = lsGetRaw(AUTH_CFG_KEY);
     if (!raw) return null;
-    try {
-      var c = JSON.parse(raw);
-      if (!authConfigValid(c)) return null;
-      return { salt: c.salt, masterHash: c.masterHash, editHash: c.editHash, updatedAt: Number(c.updatedAt) };
-    } catch (e) { return null; }
+    try { return authNormalize(JSON.parse(raw)); } catch (e) { return null; }
   }
   function authWriteLocal(cfg) {
-    if (!authConfigValid(cfg)) return false;
-    var cleanCfg = { salt: cfg.salt, masterHash: cfg.masterHash, editHash: cfg.editHash, updatedAt: Number(cfg.updatedAt) };
-    try { window.localStorage.setItem(AUTH_CFG_KEY, JSON.stringify(cleanCfg)); return true; } catch (e) { return false; }
+    var c = authNormalize(cfg);
+    if (!c) return false;
+    try { window.localStorage.setItem(AUTH_CFG_KEY, JSON.stringify(c)); return true; } catch (e) { return false; }
   }
   function authIsOwner() { return AUTH.sessionRole === "owner"; }
-  function authIsUnlocked() { return AUTH.sessionRole === "editor" || AUTH.sessionRole === "owner"; }
+  function authIsUnlocked() { return AUTH.sessionRole === "owner"; }
   function authTimingSafeEqual(a, b) {
     a = String(a == null ? "" : a);
     b = String(b == null ? "" : b);
@@ -524,12 +546,13 @@
         id: "lg_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8),
         type: type,
         at: Date.now(),
-        role: AUTH.sessionRole || "public",
+        role: AUTH.sessionRole || (AUTH.appLoggedIn ? "user" : "public"),
         device: detectDeviceLabel()
       };
       var dn = getDeviceName();
       if (dn) e.deviceName = dn;
       if (extra) {
+        if (extra.deviceName) e.deviceName = String(extra.deviceName).slice(0, 60);
         if (extra.code) e.code = String(extra.code);
         if (extra.name) e.name = String(extra.name);
         if (extra.which) e.which = String(extra.which);
@@ -546,13 +569,15 @@
     } catch (e) {}
   }
   function logCategoryOf(type) {
-    if (type === "app_open" || type === "editor_unlock" || type === "owner_unlock") return "access";
-    if (type === "edit_save" || type === "item_create" || type === "reset_all") return "edit";
+    if (type === "app_open" || type === "app_login" || type === "editor_unlock" || type === "owner_unlock") return "access";
+    if (type === "edit_save" || type === "chat_edit" || type === "item_create" || type === "reset_all") return "edit";
     if (type === "print_p1" || type === "print_p2") return "print";
     return "edit";
   }
   function logEventKey(type) {
     if (type === "app_open") return "auth.evAppOpen";
+    if (type === "app_login") return "auth.evAppLogin";
+    if (type === "chat_edit") return "auth.evChatEdit";
     if (type === "editor_unlock") return "auth.evEditorUnlock";
     if (type === "owner_unlock") return "auth.evOwnerUnlock";
     if (type === "edit_save") return "auth.evEditSave";
@@ -672,9 +697,10 @@
     }
   }
   function persistAuthConfig(next, done) {
-    if (!authConfigValid(next)) { if (done) done(false); return; }
-    AUTH.config = { salt: next.salt, masterHash: next.masterHash, editHash: next.editHash, updatedAt: Number(next.updatedAt) };
-    authWriteLocal(AUTH.config);
+    var c = authNormalize(next);
+    if (!c) { if (done) done(false); return; }
+    AUTH.config = c;
+    authWriteLocal(c);
     var api = window.__AAITTEM_SYNC__;
     if (api && typeof api.saveAuthConfig === "function") {
       try { api.saveAuthConfig(AUTH.config, function (ok) { if (done) done(ok); }); return; } catch (e) {}
@@ -700,8 +726,6 @@
     bindEnterKey($("#dc-pin"), handleAuthUnlock);
     bindEnterKey($("#setup-master"), handleAuthSetup);
     bindEnterKey($("#setup-master2"), handleAuthSetup);
-    bindEnterKey($("#setup-edit"), handleAuthSetup);
-    bindEnterKey($("#setup-edit2"), handleAuthSetup);
   }
   /* Enter / NumpadEnter → run fn (ignore IME composition; no form double-submit). */
   function bindEnterKey(el, fn) {
@@ -737,12 +761,6 @@
         '<input id="setup-master" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="' + attr(biText("auth.masterLabel")) + '">' +
         '<input id="setup-master2" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + attr(biText("auth.confirmLabel")) + '" aria-label="' + attr(biText("auth.masterLabel") + " — " + biText("auth.confirmLabel")) + '">' +
       '</div>' +
-      '<div class="auth-field">' +
-        '<label class="auth-label" for="setup-edit">' + bi("auth.editLabel") + '</label>' +
-        '<p class="auth-hint">' + bi("auth.editHint") + '</p>' +
-        '<input id="setup-edit" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="' + attr(biText("auth.editLabel")) + '">' +
-        '<input id="setup-edit2" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + attr(biText("auth.confirmLabel")) + '" aria-label="' + attr(biText("auth.editLabel") + " — " + biText("auth.confirmLabel")) + '">' +
-      '</div>' +
       '<p class="form-error auth-error" id="auth-error" role="alert"' + (AUTH.setupError ? '' : ' hidden') + '>' + esc(AUTH.setupError) + '</p>' +
       '<button type="button" class="btn btn-gold btn-block auth-submit" id="auth-setup-btn" data-action="auth-setup">' + bi("auth.createBtn") + '</button>';
     renderAuthShell(inner);
@@ -757,58 +775,55 @@
       '<button type="button" class="btn btn-gold btn-block auth-submit" id="auth-unlock-btn" data-action="auth-unlock">' + bi("auth.unlock") + '</button>';
     renderAuthShell(inner);
   }
+  /* Master PIN setup — the ONLY Data Center gate in v18 (#13181: the 4-digit
+     Edit PIN is gone). An existing appLogin / legacy fields are preserved. */
   function handleAuthSetup() {
     if (AUTH.setupBusy) return;
     var master = String(($("#setup-master") || {}).value || "").trim();
     var master2 = String(($("#setup-master2") || {}).value || "").trim();
-    var edit = String(($("#setup-edit") || {}).value || "").trim();
-    var edit2 = String(($("#setup-edit2") || {}).value || "").trim();
     if (!/^[0-9]{4,8}$/.test(master)) { showAuthError(biText("auth.errMaster"), true); return; }
-    if (!/^[0-9]{4}$/.test(edit)) { showAuthError(biText("auth.errEdit"), true); return; }
-    if (master !== master2 || edit !== edit2) { showAuthError(biText("auth.errMatch"), true); return; }
-    if (master === edit) { showAuthError(biText("auth.errDiff"), true); return; }
+    if (master !== master2) { showAuthError(biText("auth.errMatch"), true); return; }
     AUTH.setupBusy = true;
     showAuthError("", true);
-    var salt = authRandomSaltHex();
+    var existing = authNormalize(AUTH.config) || { updatedAt: 0 };
+    var salt = (existing.salt && existing.salt.length >= 8) ? existing.salt : authRandomSaltHex();
     authHashPin(master, salt, function (masterHash) {
-      authHashPin(edit, salt, function (editHash) {
-        if (masterHash === editHash) { AUTH.setupBusy = false; showAuthError(biText("auth.errDiff"), true); return; }
-        var cfg = { salt: salt, masterHash: masterHash, editHash: editHash, updatedAt: Date.now() };
-        persistAuthConfig(cfg, function (ok) {
-          AUTH.setupBusy = false;
-          AUTH.sessionRole = "owner";
-          AUTH.gateError = ""; AUTH.setupError = "";
-          ["setup-master", "setup-master2", "setup-edit", "setup-edit2"].forEach(function (id) { var el = $("#" + id); if (el) el.value = ""; });
-          recordAccessLog("owner_unlock", {});
-          refreshAccessLogs();
-          if (state.view === "dataCenter") { render(); try { window.scrollTo(0, 0); } catch (e) {} }
-          toast(biText(ok ? "auth.setupDone" : "auth.savedOffline"));
-        });
+      var cfg = Object.assign({}, existing);
+      cfg.salt = salt; cfg.masterHash = masterHash;
+      cfg.updatedAt = Math.max(Date.now(), Number(existing.updatedAt || 0) + 1);
+      persistAuthConfig(cfg, function (ok) {
+        AUTH.setupBusy = false;
+        AUTH.sessionRole = "owner";
+        AUTH.gateError = ""; AUTH.setupError = "";
+        ["setup-master", "setup-master2"].forEach(function (id) { var el = $("#" + id); if (el) el.value = ""; });
+        recordAccessLog("owner_unlock", {});
+        refreshAccessLogs();
+        if (state.view === "dataCenter") { render(); try { window.scrollTo(0, 0); } catch (e) {} }
+        toast(biText(ok ? "auth.setupDone" : "auth.savedOffline"));
       });
     });
   }
   function handleAuthUnlock() {
     if (AUTH.unlockBusy) return;
-    if (!authConfigValid(AUTH.config)) { if (state.view === "dataCenter") render(); return; }
+    var cfg = authNormalize(AUTH.config);
+    if (!cfg || !cfg.masterHash) { if (state.view === "dataCenter") render(); return; }
     var pin = String(($("#dc-pin") || {}).value || "").trim();
     if (!/^[0-9]{4,8}$/.test(pin)) { showAuthError(biText("auth.wrongPin"), false); return; }
     AUTH.unlockBusy = true;
     showAuthError("", false);
-    var cfg = AUTH.config;
     authHashPin(pin, cfg.salt, function (hash) {
       AUTH.unlockBusy = false;
-      var role = authTimingSafeEqual(hash, cfg.masterHash) ? "owner" : (authTimingSafeEqual(hash, cfg.editHash) ? "editor" : null);
-      if (!role) {
+      if (!authTimingSafeEqual(hash, cfg.masterHash)) {
         showAuthError(biText("auth.wrongPin"), false);
         var inp = $("#dc-pin");
         if (inp) { inp.value = ""; try { inp.focus(); } catch (e) {} }
         return;
       }
-      AUTH.sessionRole = role;
+      AUTH.sessionRole = "owner";
       AUTH.gateError = ""; AUTH.setupError = "";
       state.dc.pane = "items"; state.dc.savedMsg = "";
-      recordAccessLog(role === "owner" ? "owner_unlock" : "editor_unlock", {});
-      if (role === "owner") refreshAccessLogs();
+      recordAccessLog("owner_unlock", {});
+      refreshAccessLogs();
       render();
       try { window.scrollTo(0, 0); } catch (e2) {}
     });
@@ -818,6 +833,7 @@
     AUTH.gateError = ""; AUTH.setupError = "";
     state.dc.pane = "items";
     state.dc.savedMsg = "";
+    state.sheetEdit.on = false;
     closeZoom();
     render();
     try { window.scrollTo(0, 0); } catch (e) {}
@@ -829,34 +845,87 @@
     el.hidden = !msg;
     try { el.className = "auth-error owner-settings-msg " + (isErr ? "is-err" : "is-ok"); } catch (e) {}
   }
+  /* Owner Master PIN change (the only PIN left in v18). */
   function handlePinChange(kind) {
     if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
-    var cfg = AUTH.config;
-    if (!authConfigValid(cfg)) return;
-    var p1 = String(($(kind === "edit" ? "#owner-edit-pin" : "#owner-master-pin") || {}).value || "").trim();
-    var p2 = String(($(kind === "edit" ? "#owner-edit-pin2" : "#owner-master-pin2") || {}).value || "").trim();
-    var okLen = kind === "edit" ? /^[0-9]{4}$/.test(p1) : /^[0-9]{4,8}$/.test(p1);
-    if (!okLen) { setOwnerSettingsMsg(biText(kind === "edit" ? "auth.errEdit" : "auth.errMaster"), true); return; }
+    var cfg = authNormalize(AUTH.config);
+    if (!cfg || !cfg.masterHash) return;
+    var p1 = String(($("#owner-master-pin") || {}).value || "").trim();
+    var p2 = String(($("#owner-master-pin2") || {}).value || "").trim();
+    if (!/^[0-9]{4,8}$/.test(p1)) { setOwnerSettingsMsg(biText("auth.errMaster"), true); return; }
     if (p1 !== p2) { setOwnerSettingsMsg(biText("auth.errMatch"), true); return; }
     authHashPin(p1, cfg.salt, function (hash) {
-      var other = kind === "edit" ? AUTH.config.masterHash : AUTH.config.editHash;
-      if (authTimingSafeEqual(hash, other)) { setOwnerSettingsMsg(biText("auth.errDiff"), true); return; }
-      var next = {
-        salt: AUTH.config.salt,
-        masterHash: kind === "master" ? hash : AUTH.config.masterHash,
-        editHash: kind === "edit" ? hash : AUTH.config.editHash,
-        updatedAt: Date.now()
-      };
-      if (next.updatedAt <= Number(AUTH.config.updatedAt)) next.updatedAt = Number(AUTH.config.updatedAt) + 1;
+      var next = Object.assign({}, cfg);
+      next.masterHash = hash;
+      next.updatedAt = Math.max(Date.now(), Number(cfg.updatedAt || 0) + 1);
       persistAuthConfig(next, function (ok) {
-        var m = $("#owner-edit-pin"); if (m) m.value = "";
-        m = $("#owner-edit-pin2"); if (m) m.value = "";
-        m = $("#owner-master-pin"); if (m) m.value = "";
+        var m = $("#owner-master-pin"); if (m) m.value = "";
         m = $("#owner-master-pin2"); if (m) m.value = "";
         setOwnerSettingsMsg(biText(ok ? "auth.pinSaved" : "auth.savedOffline"), !ok);
         toast(biText(ok ? "auth.pinSaved" : "auth.savedOffline"));
       });
     });
+  }
+  /* Owner → change the shared Company ID + Password (#13223). Stored as
+     salted SHA-256 hashes only; syncs to every device through Firebase. */
+  function handleAppLoginChange() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var cfg = authNormalize(AUTH.config) || { updatedAt: Date.now() };
+    var idv = String(($("#owner-app-id") || {}).value || "").trim().toLowerCase();
+    var p1 = String(($("#owner-app-pass") || {}).value || "").trim();
+    var p2 = String(($("#owner-app-pass2") || {}).value || "").trim();
+    if (!/^[a-z0-9._-]{2,24}$/.test(idv)) { setOwnerSettingsMsg(biText("gate.errId"), true); return; }
+    if (p1.length < 4) { setOwnerSettingsMsg(biText("gate.errPw"), true); return; }
+    if (p1 !== p2) { setOwnerSettingsMsg(biText("gate.errMatch"), true); return; }
+    var salt = authRandomSaltHex();
+    authHashPin("id:" + idv, salt, function (idHash) {
+      authHashPin("pw:" + p1, salt, function (passHash) {
+        var next = Object.assign({}, cfg);
+        next.appLogin = { salt: salt, idHash: idHash, passHash: passHash };
+        next.updatedAt = Math.max(Date.now(), Number(cfg.updatedAt || 0) + 1);
+        persistAuthConfig(next, function (ok) {
+          ["owner-app-id", "owner-app-pass", "owner-app-pass2"].forEach(function (id) { var el = $("#" + id); if (el) el.value = ""; });
+          setOwnerSettingsMsg(biText(ok ? "auth.appChanged" : "auth.savedOffline"), !ok);
+          toast(biText(ok ? "auth.appChanged" : "auth.savedOffline"));
+        });
+      });
+    });
+  }
+  /* ── optional free Gemini API key (SHIN-AI upgrade) ──────────────── */
+  function aiGeminiKeyGet() {
+    try {
+      var cy = lsGetJSON(GEMINI_SYNC_KEY);
+      if (cy && typeof cy.key === "string" && cy.key.trim()) return { key: cy.key.trim(), sync: true };
+    } catch (e) {}
+    try {
+      var raw = lsGetRaw(GEMINI_KEY_LOCAL);
+      if (raw && raw.trim()) return { key: raw.trim(), sync: false };
+    } catch (e2) {}
+    return { key: "", sync: false };
+  }
+  function aiGeminiKeySet(key, sync) {
+    key = String(key == null ? "" : key).trim();
+    try {
+      if (!key) {
+        lsRemove(GEMINI_KEY_LOCAL);
+        lsRemove(GEMINI_SYNC_KEY);
+        return true;
+      }
+      if (sync) { lsSetJSON(GEMINI_SYNC_KEY, { key: key }); lsRemove(GEMINI_KEY_LOCAL); }
+      else { lsSetRaw(GEMINI_KEY_LOCAL, key); lsRemove(GEMINI_SYNC_KEY); }
+      return true;
+    } catch (e) { return false; }
+  }
+  function handleGeminiKeySave() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var inp = $("#owner-gemini-key");
+    var chk = $("#owner-gemini-sync");
+    var key = String(inp ? inp.value : "").trim();
+    var sync = !!(chk && chk.checked);
+    aiGeminiKeySet(key, sync);
+    if (inp) inp.value = key;
+    setOwnerSettingsMsg(biText(key ? "ai.keySaved" : "ai.keyCleared"), false);
+    toast(biText(key ? "ai.keySaved" : "ai.keyCleared"));
   }
   function handleSaveDeviceName() {
     if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
@@ -885,18 +954,28 @@
       '<div class="owner-log-foot"><button type="button" class="btn btn-danger dc-tool-btn" data-action="owner-logs-clear">' + bi("auth.logClear") + '</button></div>' +
     '</section>';
   }
+  /* Owner settings (Master PIN) — v18: Master PIN + shared Company ID/PW +
+     optional Gemini API key + device name. NO 4-digit Edit PIN anywhere. */
   function renderOwnerSettingsHtml() {
-    var inputRow = function (id, maxLen, phKey, value) {
-      return '<input id="' + id + '" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="' + maxLen + '" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + attr(biText(phKey)) + '"' + (value != null ? ' value="' + attr(value) + '"' : '') + '>';
+    var pinRow = function (id, maxLen, phKey) {
+      return '<input id="' + id + '" class="input auth-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="' + maxLen + '" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + attr(biText(phKey)) + '">';
     };
+    var gk = aiGeminiKeyGet();
     return '<section class="dc-tool-card owner-settings-card" id="owner-settings-card">' +
       '<div class="dc-tool-main"><h3>' + bi("auth.pinSettings") + '</h3><p>' + bi("auth.pinSettingsDesc") + '</p></div>' +
-      '<div class="owner-pin-group"><h4 class="owner-subhead">' + bi("auth.changeEdit") + '</h4><p class="auth-hint">' + bi("auth.editHint") + '</p>' +
-        '<div class="owner-pin-row">' + inputRow("owner-edit-pin", 4, "auth.newPin") + inputRow("owner-edit-pin2", 4, "auth.confirmLabel") +
-        '<button type="button" class="btn btn-ghost owner-btn" data-action="change-edit-pin">' + bi("auth.savePin") + '</button></div></div>' +
       '<div class="owner-pin-group"><h4 class="owner-subhead">' + bi("auth.changeMaster") + '</h4><p class="auth-hint">' + bi("auth.masterHint") + '</p>' +
-        '<div class="owner-pin-row">' + inputRow("owner-master-pin", 8, "auth.newPin") + inputRow("owner-master-pin2", 8, "auth.confirmLabel") +
+        '<div class="owner-pin-row">' + pinRow("owner-master-pin", 8, "auth.newPin") + pinRow("owner-master-pin2", 8, "auth.confirmLabel") +
         '<button type="button" class="btn btn-ghost owner-btn" data-action="change-master-pin">' + bi("auth.savePin") + '</button></div></div>' +
+      '<div class="owner-pin-group" id="owner-app-login-group"><h4 class="owner-subhead">' + bi("auth.appGroup") + '</h4>' +
+        '<p class="auth-hint">' + bi("auth.pinSettingsDesc") + '</p>' +
+        '<div class="owner-pin-row"><input id="owner-app-id" class="input auth-input" type="text" maxlength="24" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="' + attr(biText("gate.idLabel")) + '" aria-label="' + attr(biText("gate.idLabel")) + '">' +
+        '<input id="owner-app-pass" class="input auth-input" type="password" maxlength="64" autocomplete="new-password" placeholder="' + attr(biText("gate.pwLabel")) + '" aria-label="' + attr(biText("gate.pwLabel")) + '">' +
+        '<input id="owner-app-pass2" class="input auth-input" type="password" maxlength="64" autocomplete="new-password" placeholder="' + attr(biText("gate.errMatch")) + '" aria-label="' + attr(biText("gate.pwLabel")) + '">' +
+        '<button type="button" class="btn btn-ghost owner-btn" data-action="change-app-login">' + bi("auth.appSave") + '</button></div></div>' +
+      '<div class="owner-pin-group" id="owner-gemini-group"><h4 class="owner-subhead">🤖 ' + bi("ai.geminiTitle") + '</h4><p class="auth-hint">' + bi("ai.geminiDesc") + '</p>' +
+        '<div class="owner-pin-row"><input id="owner-gemini-key" class="input auth-input" type="password" maxlength="120" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="AIza…" value="' + attr(gk.key) + '" aria-label="' + attr(biText("ai.geminiTitle")) + '">' +
+        '<label class="owner-gemini-sync"><input type="checkbox" id="owner-gemini-sync"' + (gk.sync ? " checked" : "") + '> ' + bi("ai.geminiSync") + '</label>' +
+        '<button type="button" class="btn btn-ghost owner-btn" data-action="save-gemini-key">' + bi("ai.saveKey") + '</button></div></div>' +
       '<div class="owner-pin-group"><h4 class="owner-subhead">' + bi("auth.deviceName") + '</h4><p class="auth-hint">' + bi("auth.deviceNameDesc") + '</p>' +
         '<div class="owner-pin-row"><input id="owner-device-name" class="input auth-input" type="text" maxlength="60" autocomplete="off" placeholder="' + attr(biText("auth.deviceNamePh")) + '" value="' + attr(getDeviceName()) + '" aria-label="' + attr(biText("auth.deviceName")) + '">' +
         '<button type="button" class="btn btn-ghost owner-btn" data-action="save-device-name">' + bi("auth.saveDevice") + '</button></div></div>' +
@@ -1144,8 +1223,20 @@
     return original == null ? "" : String(original);
   }
   function sheetTextHtml(s) { return esc(s).replace(/\n/g, "<br>"); }
+  /* sw v18 (#13181) — ZERO editing outside Data Center: a sheet cell may only
+     be edited while the Owner is unlocked AND the sheet is a Data Center editor
+     preview (성형조건표 / 체크시트 미리보기 opened from the editor). */
+  function inDataCenterEditContext() {
+    if (!authIsOwner()) return false;
+    if (state.view === "dataCenter" || state.view === "editItem" || state.view === "editCheck" ||
+        state.view === "editStandard" || state.view === "newCustom") return true;
+    if (state.view === "standard" && state.standard && state.standard.fromEditor) return true;
+    if (state.view === "checkSheet" && state.checkSheet && state.checkSheet.from === "editor") return true;
+    if (state.view === "previewBoth") return true;
+    return false;
+  }
   function sheetEditTagOn() {
-    return !!(state && state.sheetEdit && state.sheetEdit.on && authIsOwner());
+    return !!(state && state.sheetEdit && state.sheetEdit.on && inDataCenterEditContext());
   }
   /* Data values default to 이 품목만; fixed labels / headings default to 전체 공통. */
   var SHEET_ITEM_SCOPE_RE = /^(?:p1:(?:carVal|procHeadVal|procNoVal|bigProcVal|nameVal|materialVal|processNameVal|codeVal|cycleVal|prodVal|equipVal|cvVal|yearQtyVal|revDateVal|revReasonVal|revConfirmVal|revNoteVal|revNoVal|heatUpper|heatLower|moldTempUpper|moldTempLower|heatMethod|moldTempMethod|meterTotal|meter1|meter2|meter3|meterMethod|chamberTemp|chamberMethod|chargeTime|chargeMethod|sprueTemp|sprueMethod|injectionTime|injectionTimeMethod|cureTime|cureMethod|inj1a|inj1b|inj2a|inj2b|inj3a|inj3b|injectionPressure|injectionPressureMethod|moldOpenTime|moldOpenMethod|gasVent|nozzle|insp[1-4](?:Item|Spec|Method|Cycle|Action)|abnormalBody|importantNote)|p2:(?:carVal|codeVal|nameVal|equipVal|item\d+|spec\d+|method\d+|cycle\d+|sub\d+|checkNote|rule\d))$/;
@@ -1153,7 +1244,7 @@
     return SHEET_ITEM_SCOPE_RE.test(String(key || "")) ? "item" : "global";
   }
   function sheetEditToggleHtml(sheet) {
-    if (!authIsOwner()) return "";
+    if (!inDataCenterEditContext()) return "";
     var on = !!(state.sheetEdit && state.sheetEdit.on);
     var lab = biText(on ? "se.editOn" : "se.edit");
     return '<button type="button" class="btn btn-ghost sheet-edit-toggle no-print' + (on ? " is-on" : "") + '" data-action="sheet-edit-toggle" data-sheet="' + attr(sheet) + '" aria-pressed="' + (on ? "true" : "false") + '" aria-label="' + attr(lab) + '" title="' + attr(lab) + '"><span class="se-ico" aria-hidden="true">✏️</span><span class="se-txt">' + bi(on ? "se.editOn" : "se.edit") + '</span></button>';
@@ -1539,7 +1630,7 @@
     }
   }
   function ctblPillHtml(loc, itemId) {
-    if (!authIsOwner()) return "";
+    if (!inDataCenterEditContext()) return "";
     return '<button type="button" class="btn btn-ghost ctbl-pill no-print" data-action="ctbl-open" data-ctbl-loc="' + attr(loc || "p1") + '"' + (itemId != null ? ' data-ctbl-item="' + attr(itemId) + '"' : "") + ' aria-label="' + attr(biText("tbl.new")) + '" title="' + attr(biText("tbl.new")) + '"><span class="cp-ico" aria-hidden="true">＋</span><span class="cp-txt">' + bi("tbl.newShort") + '</span></button>';
   }
   function renderOwnerCtblHtml() {
@@ -2417,7 +2508,7 @@
     }).join("");
     return '<section class="injps-card' + (panel ? " injps-panel" : "") + '" id="' + (panel ? "injps-detail-panel" : "injps-detail") + '">' +
       '<div class="injps-card-top"><h3 class="injps-card-h">' + injPsTitleHtml('<span class="injps-mach">' + esc(m) + '호기</span>') + '</h3>' +
-      (authIsUnlocked() ? '<button type="button" class="injps-edit-btn" data-action="edit-injps" aria-label="' + attr(biText("injps.editBtnAria")) + '">' + bi("injps.editBtn") + '</button>' : '') + '</div>' +
+      (inDataCenterEditContext() ? '<button type="button" class="injps-edit-btn" data-action="edit-injps" aria-label="' + attr(biText("injps.editBtnAria")) + '">' + bi("injps.editBtn") + '</button>' : '') + '</div>' +
       (has ? "" : '<p class="injps-empty">' + bi("injps.panelEmpty") + '</p>') +
       '<div class="injps-grid">' + head + body + '</div></section>';
   }
@@ -3325,7 +3416,7 @@
       var meta = null;
       try { meta = document.querySelector ? document.querySelector('meta[name="theme-color"]') : null; } catch (eM) {}
       if (meta && typeof meta.setAttribute === "function") meta.setAttribute("content", dark ? "#0c203f" : "#eef3ee");
-      var editing = !!(state && state.sheetEdit && state.sheetEdit.on && authIsOwner() && (state.view === "standard" || state.view === "checkSheet"));
+      var editing = !!(state && state.sheetEdit && state.sheetEdit.on && inDataCenterEditContext() && (state.view === "standard" || state.view === "checkSheet" || state.view === "previewBoth"));
       if (de.classList) {
         if (editing && de.classList.add) de.classList.add("sheet-edit-on");
         if (!editing && de.classList.remove) de.classList.remove("sheet-edit-on");
@@ -3342,7 +3433,7 @@
     var mr = $("#modal-root");
     var modalOpen = !!(mr && String(mr.innerHTML || "").indexOf("modal-backdrop") >= 0);
     var intro = null;
-    try { intro = document.querySelector ? document.querySelector("#intro-splash") : null; } catch (eI) {}
+    try { intro = document.querySelector ? (document.querySelector("#login-gate") || document.querySelector("#intro-splash")) : null; } catch (eI) {}
     if (zoomOpen || modalOpen || intro) { m.className = base + " is-off"; return; }
     var hs = $("#home-shell");
     if (hs && hs.className != null && String(hs.className).indexOf("home-shell") >= 0) {
@@ -3413,9 +3504,9 @@
     AUTH.gateError = "";
     AUTH.setupError = "";
     closeZoom();
-    if (!authIsUnlocked()) {
+    if (!authIsOwner()) {
       ensureAuthConfig(function () {
-        if (state.view === "dataCenter" && !authIsUnlocked()) render();
+        if (state.view === "dataCenter" && !authIsOwner()) render();
       });
     }
     render();
@@ -3621,7 +3712,9 @@
       '</form>' +
       '<section class="results" id="search-results" hidden></section>' +
       /* #10346 / #10355 — crisp creator credit, Home footer only (never on printed A4 forms) */
-      '<footer class="credit-line home-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">SHINSUNG</span></footer>' +
+      '<footer class="credit-line home-credit">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">SHINSUNG</span>' +
+        (AUTH.appLoggedIn ? ' <span class="credit-dot" aria-hidden="true">·</span> <button type="button" class="home-logout" data-action="app-logout" aria-label="' + attr(biText("gate.logout")) + '">' + esc(biText("gate.logout")) + '</button>' : '') +
+      '</footer>' +
       '</main></div>';
 
     homeEls = {
@@ -3678,7 +3771,7 @@
     if (e.isComposing || e.keyCode === 229) return;
     if (e.defaultPrevented) return;
     var root = document.documentElement;
-    if (root && root.classList && root.classList.contains("intro-lock")) return; /* intro splash owns Enter */
+    if (root && root.classList && (root.classList.contains("intro-lock") || root.classList.contains("gate-lock"))) return; /* login gate owns Enter */
     var mr = $("#modal-root"), zr = $("#zoom-root");
     if ((mr && mr.innerHTML && mr.innerHTML.trim()) || (zr && zr.innerHTML && zr.innerHTML.trim())) return;
     if ($("#lang-backdrop")) return;
@@ -4296,7 +4389,7 @@
 
     var html = '<main class="page">' +
       '<div class="detail-top"><button type="button" class="btn-back" data-action="back-detail">← ' + bi(d.fromChoices ? "detail.backMold" : "detail.backNew") + '</button>' +
-      '<div class="detail-top-actions">' + refreshBtnHtml() + langPillHtml(true) + ctblPillHtml("detail", d.id) + (authIsUnlocked() ? '<button type="button" class="btn btn-ghost" data-action="edit-item">✎ ' + bi("detail.edit") + '</button>' : '') + '</div></div>' +
+      '<div class="detail-top-actions">' + refreshBtnHtml() + langPillHtml(true) + '</div></div>' +
       (d.note ? '<p class="other-file-note">' + esc(d.note) + '</p>' : '') +
       '<section class="detail-card"><div class="detail-hero">' +
         '<div class="detail-head-row"><div class="detail-head-main"><div class="badge-row">' +
@@ -5479,7 +5572,7 @@
       if (dirty) return true;
       var dn = $("#owner-device-name");
       if (dn && String(dn.value || "").trim() !== String(getDeviceName() || "").trim()) return true;
-      var pins = ["#owner-edit-pin", "#owner-edit-pin2", "#owner-master-pin", "#owner-master-pin2"];
+      var pins = ["#owner-app-id", "#owner-app-pass", "#owner-app-pass2", "#owner-master-pin", "#owner-master-pin2"];
       for (var i = 0; i < pins.length; i++) { var el = $(pins[i]); if (el && el.value) return true; }
     } catch (e) {}
     return false;
@@ -5617,9 +5710,10 @@
 
   function renderDataCenter() {
     var app = $("#app");
-    if (!authIsUnlocked()) {
-      if (!AUTH.config && AUTH.checking) { renderAuthLoading(); return; }
-      if (!AUTH.config) { renderAuthSetup(); return; }
+    if (!authIsOwner()) {
+      var acfg = authNormalize(AUTH.config);
+      if (!acfg && AUTH.checking) { renderAuthLoading(); return; }
+      if (!acfg || !acfg.masterHash) { renderAuthSetup(); return; }
       renderAuthGate(); return;
     }
     var dc = state.dc;
@@ -5716,8 +5810,10 @@
       }, true);
     }
     /* #11763 — Enter in the owner PIN / device-name boxes runs its own button */
-    bindEnterKey($("#owner-edit-pin"), function () { handlePinChange("edit"); });
-    bindEnterKey($("#owner-edit-pin2"), function () { handlePinChange("edit"); });
+    bindEnterKey($("#owner-app-id"), handleAppLoginChange);
+    bindEnterKey($("#owner-app-pass"), handleAppLoginChange);
+    bindEnterKey($("#owner-app-pass2"), handleAppLoginChange);
+    bindEnterKey($("#owner-gemini-key"), handleGeminiKeySave);
     bindEnterKey($("#owner-master-pin"), function () { handlePinChange("master"); });
     bindEnterKey($("#owner-master-pin2"), function () { handlePinChange("master"); });
     bindEnterKey($("#owner-device-name"), handleSaveDeviceName);
@@ -5791,7 +5887,7 @@
   }
 
   /* ── backup export / import ───────────────────────────────────── */
-  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:", "label_patch:", "sheet_patch:", "custom_tbl:"];
+  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:", "label_patch:", "sheet_patch:", "custom_tbl:", "ai_cfg:"];
 
   function exportBackup() {
     if (!authIsUnlocked()) { openDataCenter(); return; }
@@ -8286,9 +8382,21 @@
       case "auth-setup": handleAuthSetup(); break;
       case "auth-unlock": handleAuthUnlock(); break;
       case "dc-lock": lockDataCenter(); break;
-      case "change-edit-pin": handlePinChange("edit"); break;
       case "change-master-pin": handlePinChange("master"); break;
+      case "change-app-login": handleAppLoginChange(); break;
+      case "save-gemini-key": handleGeminiKeySave(); break;
       case "save-device-name": handleSaveDeviceName(); break;
+      /* sw v18 — login gate (Company ID + Password) + logout + SHIN-AI chat */
+      case "gate-submit": handleGateSubmit(); break;
+      case "gate-sound": toggleGateSound(); break;
+      case "app-logout": appLogout(); break;
+      case "ai-toggle": toggleAiChat(); break;
+      case "ai-close": toggleAiChat(false); break;
+      case "ai-send": aiChatSend(); break;
+      case "ai-chip": aiChipClick(actionEl); break;
+      case "ai-edit-confirm": aiEditConfirm(actionEl.getAttribute("data-ai-edit")); break;
+      case "ai-edit-cancel": aiEditCancel(); break;
+      case "ai-clear": aiChatClear(); break;
       case "owner-logs-refresh": refreshAccessLogs(); break;
       case "log-filter":
         state.dc.logFilter = actionEl.getAttribute("data-log-filter") || "all";
@@ -8514,75 +8622,31 @@
     updateTopMask();
   }
 
-  /* 2026-12-26 #11632/#11649/#11661/#11702/#11714 — startup splash with the user's OWN
-     SHINSUNG intro REPLACED by the new 1280×720 clip: segment 5.5s–10.0s =
-     exact 4.5s (opening "backwards hands" scene skipped; isometric cube + orange
-     pieces → glowing 3D S + SHINSUNG reveal + full ending linger; Gemini sparkle
-     removed with ffmpeg delogo=x=1120:y=568:w=90:h=86 so 100% of the original
-     framing stays intact and laptop/desktop stays razor-sharp — no downscale).
-     The animated WebP (intro.webp — 1280×720 HD, 15 fps, 68 frames, 4.53 s, 1.46 MB, plays
-     once) is inlined as a data:image/webp;base64,... URI in data/intro.js
-     (window.__SHINSUNG_INTRO_ART__) — the exact same mechanism as
-     window.__SHINSUNG_LOGO__ / data/images.js. Pickle's sandboxed iPhone
-     mini-app WebView does not guarantee relative binary asset paths like
-     src="intro.webp" (img.onerror silently closed the splash in milliseconds),
-     whereas an inline data: URI loads everywhere: iPhone WKWebView, Android
-     WebView, macOS/Windows browsers and the offline PC/Wi-Fi server.py.
-     A fullscreen dark overlay above the already-rendered Home; tap / click /
-     Esc / Enter skips. The splash plays on EVERY fresh open of the app: only
-     the in-memory window.__SHINSUNG_INTRO_DONE__ flag suppresses a replay
-     inside the same open (no web storage — it can persist across soft
-     reopens; no motion-preference skip — iOS Reduce Motion must not hide
-     it). A 4.5s timer started on img.onload lets the logo finish, a 6.0s hard
-     cap and img.onerror always close it, and the 0.55s CSS fade reveals Home —
-     a dark screen can never trap the user.
-     #11632/#11714 — STARTUP SOUND (ALWAYS ON by default): the matching 5.5s–10.0s
-     (4.5s) audio track of the same new clip (no time-stretch), gain +5.6 dB,
-     0.02s fade-in, 0.20s fade-out at 4.30–4.50s, peak −3.2 dBFS, MP3 96 kbps
-     stereo 48 kHz, 54,432 bytes, inlined as data:audio/mpeg;base64,... in data/intro.js
-     (window.__SHINSUNG_INTRO_AUDIO__). One Audio element (preload="auto",
-     muted=false, volume 0.9): play() is attempted the moment the splash opens
-     (PC / Android / desktop browsers). When the WebView blocks unmuted autoplay
-     (iOS WKWebView/Safari) the splash is NOT disturbed: a small "🔊 Sound"
-     pill appears beside "✕ Skip"; the very first pointerdown/touchstart/click
-     anywhere on the splash — or the pill — unlocks and plays the sound WITHOUT
-     skipping the intro. Every close/skip pauses and rewinds the audio so it
-     can never bleed onto Home.
-     #11879 — TAP-ANYWHERE SOUND HARDENING: audio.currentTime is only written
-     once readyState >= 1 (iOS Safari silently fails when seeking at readyState 0);
-     a lightweight Web Audio API fallback (AudioContext / webkitAudioContext)
-     decodes the EXACT same inline base64 MP3 (window.__SHINSUNG_INTRO_AUDIO__,
-     zero extra asset, zero network) into an AudioBuffer at splash init and plays
-     it synchronously inside the first gesture whenever <audio>.play() is blocked
-     or rejected — so the first tap anywhere on the splash always makes sound on
-     iPhone Safari / WKWebView without skipping. <audio> and Web Audio never sound
-     at the same time; both stop cleanly on close() and on the 🔊 pill mute toggle
-     (which toggles whichever backend is active).
-     #10181 — SEAMLESS REVEAL: the splash ground is the same dark navy as Home
-     (radial #0b1d3a → #071225); on close the splash dissolves (opacity 0,
-     scale 1.04, 0.55s) while #app materialises (opacity 0→1, scale .985→1,
-     0.55s), so the search screen grows out of the glowing logo with no cut. */
-  var INTRO_ART_FALLBACK = "intro.webp";
-  var INTRO_HOLD_MS = 4500;     /* animated WebP = 68 frames = 4.534s (#11714: 5.5s–10.0s) */
-  var INTRO_SAFETY_MS = 6000;   /* hard cap: never trap the user on a dark screen */
-  var INTRO_FADE_MS = 600;      /* matches the .intro-splash 0.55s dissolve + 50ms margin (#10181) */
-  var INTRO_AUDIO_VOLUME = 0.9; /* #10211 — sound ALWAYS ON by default, loud & clear */
-  var introAudioRef = null;     /* last Audio element (debug hook only) */
-  var introSoundRef = null;     /* #11879 — live intro sound state (audio + Web Audio fallback) debug hook */
-  function introArtSrc() {
-    try {
-      var inlineArt = window.__SHINSUNG_INTRO_ART__;
-      if (typeof inlineArt === "string" && inlineArt.indexOf("data:image/webp;base64,") === 0) return inlineArt;
-    } catch (e) { /* fall back to the relative file below */ }
-    return INTRO_ART_FALLBACK;
-  }
-  function introAudioSrc() {
-    try {
-      var inlineAudio = window.__SHINSUNG_INTRO_AUDIO__;
-      if (typeof inlineAudio === "string" && inlineAudio.indexOf("data:audio/mpeg;base64,") === 0) return inlineAudio;
-    } catch (e2) {}
-    return "";
-  }
+  /* ═══════════════════════════════════════════════════════════════
+     LOGIN GATE — sw v18 (#13181 / #13223 / #13226)
+     • The user's 30s HD clip (aaittem-saarc/intro_v18.mp4, Gemini sparkles
+       removed, H.264 +faststart + AAC) plays FULL-SCREEN, looping forever,
+       muted + playsinline + autoplay, with a small circular 🔊 toggle.
+     • After 5.0 s a dark frosted-glass Company Login card fades in over the
+       looping video (Company ID + Password + optional name/device label so
+       the Owner's 접속 기록 shows who logged in). Until a valid ID + Password
+       is submitted the video never stops — there is no skip / auto-dismiss.
+     • First time (no appLogin hash in shinsung_auth_config.json yet): the card
+       becomes 최초 설정 → create the shared Company ID + Password (salted
+       SHA-256 hashes, synced to every device through Firebase).
+     • On success the gate cross-dissolves straight into the Home screen.
+     • Pickle's sandboxed WebView fallback: an inline data:image poster
+       (window.__SHINSUNG_INTRO_POSTER__ in data/intro.js) replaces the video
+       if the relative .mp4 path cannot start.
+     ═══════════════════════════════════════════════════════════════ */
+  var GATE_VIDEO_FALLBACK = "intro_v18.mp4";
+  var GATE_POSTER_FALLBACK = "intro_v18_poster.jpg";
+  var GATE_CARD_DELAY_MS = 5000;   /* the login card fades in after 5.0 s */
+  var GATE_FADE_MS = 650;
+  var GATE = { el: null, video: null, card: null, soundBtn: null, poster: null, timer: null, muted: true, cardShown: false, leaving: false, mode: "", idVal: "", videoStarted: false };
+  var introAudioRef = null;
+  var introSoundRef = null;
+
   function introNow() {
     try { if (window.performance && typeof window.performance.now === "function") return window.performance.now(); } catch (e3) {}
     return Date.now();
@@ -8593,20 +8657,12 @@
   function introMarkDone() {
     try { window.__SHINSUNG_INTRO_DONE__ = true; } catch (e) {}
   }
-  function introSkipLabel() {
-    var t = uiLang === "ko" ? K("intro.skip") : L("intro.skip");
-    return t || K("intro.skip") || "Skip";
-  }
   function introSoundLabel() {
     var t = uiLang === "ko" ? K("intro.sound") : L("intro.sound");
     return t || K("intro.sound") || "Sound";
   }
-  /* #12270 — iPhone Silent Mode (🔕) mutes BOTH <audio> and Web Audio unless the
-     page audio session is "playback". navigator.audioSession.type = "playback"
-     (iOS 17+ Safari / WKWebView) routes the intro sound through the media
-     channel, so the first tap is audible even with the hardware ring/silent
-     switch ON. Must run BEFORE new AudioContext() / audio.play(). Guarded — a
-     harmless no-op on browsers that do not expose navigator.audioSession. */
+  /* #12270 — iPhone Silent Mode (🔕) mutes media unless the page audio session
+     is "playback". Must run before play() / AudioContext. Guarded no-op. */
   function introEnablePlaybackSession() {
     try {
       if (typeof navigator !== "undefined" && navigator && navigator.audioSession &&
@@ -8615,374 +8671,849 @@
       }
     } catch (eAS) {}
   }
-  function introSplashAllowed() {
-    /* #10090 — in-memory flag ONLY: every fresh app open plays the intro;
-       internal navigation inside the same open never replays it. */
-    return !introMemoryDone();
+  function gateVideoSrc() {
+    try { var v = window.__SHINSUNG_INTRO_VIDEO__; if (typeof v === "string" && v) return v; } catch (e) {}
+    return GATE_VIDEO_FALLBACK;
   }
-  function initIntroSplash() {
+  function gatePosterSrc() {
+    try { var p = window.__SHINSUNG_INTRO_POSTER__; if (typeof p === "string" && p.indexOf("data:image/") === 0) return p; } catch (e) {}
+    return GATE_POSTER_FALLBACK;
+  }
+  function introArtSrc() { return gatePosterSrc(); }
+  function introAudioSrc() { return ""; }
+  function introSplashAllowed() {
+    /* #10090 — in-memory ONLY: every fresh app open shows the video + login */
+    return !introMemoryDone() && !AUTH.appLoggedIn;
+  }
+  function gateMode() {
+    var cfg = authNormalize(AUTH.config);
+    if (!cfg && (AUTH.checking || !AUTH.resolved)) return "loading";
+    if (cfg && authAppLoginValid(cfg.appLogin)) return "login";
+    return "setup";
+  }
+  function gateCardInnerHtml(mode) {
+    var savedUser = "";
+    try { savedUser = window.localStorage.getItem(LOGIN_USER_KEY) || ""; } catch (e) {}
+    if (mode === "loading") {
+      return '<div class="gate-loading"><span class="auth-spinner" aria-hidden="true"></span><p>' + esc(biText("gate.checking")) + '</p></div>';
+    }
+    if (mode === "setup") {
+      return '<div class="gate-head"><span class="gate-badge" aria-hidden="true">🔐</span><h2>' + esc(biText("gate.setupTitle")) + '</h2><p>' + esc(biText("gate.setupSub")) + '</p></div>' +
+        '<label class="gate-field"><span>' + esc(biText("gate.idLabel")) + '</span><input id="gate-id" class="gate-input" type="text" maxlength="24" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="shinsung" value="' + attr(GATE.idVal || "") + '"></label>' +
+        '<label class="gate-field"><span>' + esc(biText("gate.pwLabel")) + '</span><input id="gate-password" class="gate-input" type="password" maxlength="64" autocomplete="new-password" placeholder="••••••"></label>' +
+        '<label class="gate-field"><span>' + esc(biText("auth.confirmLabel")) + '</span><input id="gate-pw2" class="gate-input" type="password" maxlength="64" autocomplete="new-password" placeholder="••••••"></label>' +
+        '<p class="gate-err" id="gate-error" role="alert" hidden></p>' +
+        '<button type="button" class="gate-submit" id="gate-submit" data-action="gate-submit">' + esc(biText("gate.setupBtn")) + '</button>';
+    }
+    return '<div class="gate-head"><span class="gate-badge" aria-hidden="true">🔐</span><h2>' + esc(biText("gate.title")) + '</h2><p>' + esc(biText("gate.sub")) + '</p></div>' +
+      '<label class="gate-field"><span>' + esc(biText("gate.idLabel")) + '</span><input id="gate-id" class="gate-input" type="text" maxlength="24" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="ID"></label>' +
+      '<label class="gate-field"><span>' + esc(biText("gate.pwLabel")) + '</span><input id="gate-password" class="gate-input" type="password" maxlength="64" autocomplete="current-password" placeholder="••••••"></label>' +
+      '<label class="gate-field gate-field-name"><span>' + esc(biText("gate.nameLabel")) + '</span><input id="gate-name" class="gate-input" type="text" maxlength="60" autocomplete="off" value="' + attr(savedUser) + '" placeholder="' + attr(biText("gate.namePh")) + '"></label>' +
+      '<p class="gate-err" id="gate-error" role="alert" hidden></p>' +
+      '<button type="button" class="gate-submit" id="gate-submit" data-action="gate-submit">' + esc(biText("gate.loginBtn")) + '</button>';
+  }
+  function renderGateCard(force) {
+    if (!GATE.card) return;
+    var mode = gateMode();
+    if (!force && GATE.mode === mode) return;
+    try { var curId = GATE.card.querySelector("#gate-id"); if (curId && curId.value) GATE.idVal = String(curId.value).trim().toLowerCase(); } catch (e0) {}
+    GATE.mode = mode;
+    GATE.card.innerHTML = gateCardInnerHtml(mode);
+    var inputs = GATE.card.querySelectorAll ? GATE.card.querySelectorAll("input") : [];
+    for (var i = 0; i < inputs.length; i++) bindEnterKey(inputs[i], handleGateSubmit);
+  }
+  function showGatePoster() {
+    if (!GATE.el) return;
+    GATE.videoStarted = false;
+    try { if (GATE.video) GATE.video.style.display = "none"; } catch (e) {}
+    try { if (GATE.poster) GATE.poster.hidden = false; } catch (e2) {}
+  }
+  function showGateCard() {
+    if (!GATE.el || GATE.cardShown) return;
+    GATE.cardShown = true;
+    renderGateCard(true);
+    var c = GATE.card;
+    if (c) { c.hidden = false; try { c.classList.add("is-in"); } catch (e) {} }
+    try {
+      var first = c && c.querySelector("#gate-id");
+      if (first && window.matchMedia && window.matchMedia("(pointer: fine)").matches) first.focus();
+    } catch (e2) {}
+  }
+  function toggleGateSound() {
+    var v = GATE.video;
+    if (!v) return;
+    introEnablePlaybackSession();
+    GATE.muted = !GATE.muted;
+    try { v.muted = GATE.muted; } catch (e) {}
+    if (!GATE.muted) { try { var pr = v.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (e2) {} }
+    var btn = GATE.soundBtn;
+    if (btn) {
+      try { btn.setAttribute("aria-pressed", GATE.muted ? "false" : "true"); btn.classList.toggle("is-on", !GATE.muted); } catch (e3) {}
+      var ico = btn.querySelector ? btn.querySelector(".gate-sound-ico") : null;
+      if (ico) ico.textContent = GATE.muted ? "🔇" : "🔊";
+    }
+  }
+  function openLoginGate() {
+    if (GATE.el) return GATE.el;
     if (!introSplashAllowed()) return null;
     var host = document.body;
     if (!host || !host.appendChild) return null;
-    var existing = null;
-    try { existing = document.getElementById ? document.getElementById("intro-splash") : null; } catch (e0) {}
-    if (existing) return existing;
-    var openedAt = introNow();
-    var aSrc = introAudioSrc();
-    introEnablePlaybackSession();   /* #12270 — before Audio / AudioContext are created */
-    var overlay = document.createElement("div");
-    overlay.id = "intro-splash";
-    overlay.className = "intro-splash";
-    overlay.setAttribute("role", "presentation");
-    /* #12433 (IMG_8197) — "Ei lekha gula bad diye den": the intro splash
-       action buttons are sleek ICON-ONLY circles (🔊/🔇 sound, ✕ skip) —
-       zero visible text; aria-label + title keep them accessible. */
-    overlay.innerHTML = '<img id="intro-art" class="intro-art" src="' + attr(introArtSrc()) + '" alt="" aria-hidden="true" draggable="false">' +
-      '<div class="intro-actions">' +
-      (aSrc ? '<button type="button" id="intro-sound" class="intro-sound" aria-label="' + attr(introSoundLabel()) + '" title="' + attr(introSoundLabel()) + '" aria-pressed="false">' +
-        '<span class="intro-sound-ico" aria-hidden="true">🔊</span></button>' : '') +
-      '<button type="button" id="intro-skip" class="intro-skip" aria-label="' + attr(introSkipLabel()) + '" title="' + attr(introSkipLabel()) + '"><span class="intro-skip-ico" aria-hidden="true">✕</span></button>' +
-      '</div>';
-    host.appendChild(overlay);
-    updateTopMask();
+    var vSrc = gateVideoSrc(), pSrc = gatePosterSrc();
+    var el = document.createElement("div");
+    el.id = "login-gate";
+    el.className = "login-gate";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-label", "SHINSUNG");
+    el.innerHTML =
+      '<video id="gate-video" class="gate-video" autoplay loop muted playsinline preload="auto" poster="' + attr(pSrc) + '" aria-hidden="true">' +
+        '<source src="' + attr(vSrc) + '" type="video/mp4">' +
+      '</video>' +
+      '<img id="gate-poster" class="gate-poster" src="' + attr(pSrc) + '" alt="" aria-hidden="true" draggable="false" hidden>' +
+      '<div class="gate-shade" aria-hidden="true"></div>' +
+      '<button type="button" id="gate-sound" class="gate-sound" data-action="gate-sound" aria-label="' + attr(introSoundLabel()) + '" title="' + attr(introSoundLabel()) + '" aria-pressed="false"><span class="gate-sound-ico" aria-hidden="true">🔇</span></button>' +
+      '<div id="gate-card" class="gate-card" hidden>' + gateCardInnerHtml("loading") + '</div>' +
+      '<p class="gate-credit credit-line">Developed by <b class="credit-name">SHAKIL</b> <span class="credit-dot" aria-hidden="true">·</span> <span class="credit-org">신성산업㈜</span></p>';
+    host.appendChild(el);
+    GATE.el = el; GATE.muted = true; GATE.cardShown = false; GATE.leaving = false; GATE.mode = "loading"; GATE.videoStarted = false;
+    GATE.video = el.querySelector("#gate-video");
+    GATE.card = el.querySelector("#gate-card");
+    GATE.soundBtn = el.querySelector("#gate-sound");
+    GATE.poster = el.querySelector("#gate-poster");
     var root = document.documentElement;
-    if (root && root.classList) root.classList.add("intro-lock");
-    var art = overlay.querySelector ? overlay.querySelector("#intro-art") : null;
-    var soundBtn = overlay.querySelector ? overlay.querySelector("#intro-sound") : null;
-    var skipBtn = overlay.querySelector ? overlay.querySelector("#intro-skip") : null;
-    var done = false, hold = null, safety = null;
-    var audio = null, soundOn = false, blocked = false, userMuted = false, unlockTries = 0;
-    var playSeq = 0;              /* #11006/#11879 — every play attempt owns a seq */
-    var activeBackend = "";       /* #11879 — "audio" | "wa" | "": only ONE backend sounds at a time */
-    var audioRejected = false;    /* #11879 — true once <audio>.play() actually rejected (not just pending) */
-    var waCtx = null, waBuf = null, waSrc = null;
-    if (aSrc && typeof window.Audio === "function") {
-      try {
-        audio = new window.Audio(aSrc);
-        audio.preload = "auto";
-        audio.muted = false;          /* #10211 — never start muted */
-        audio.defaultMuted = false;
-        audio.volume = INTRO_AUDIO_VOLUME;
-        introAudioRef = audio;
-      } catch (eA) { audio = null; }
+    if (root && root.classList && root.classList.add) root.classList.add("gate-lock");
+    introEnablePlaybackSession();
+    var v = GATE.video;
+    if (v) {
+      try { v.muted = true; } catch (eM) {}
+      v.addEventListener("loadeddata", function () { GATE.videoStarted = true; });
+      v.addEventListener("error", showGatePoster);
+      var srcEl = v.querySelector ? v.querySelector("source") : null;
+      if (srcEl) srcEl.addEventListener("error", showGatePoster);
+      try { var p1 = v.play(); if (p1 && p1.catch) p1.catch(function () {}); } catch (eP) {}
+      setTimeout(function () { if (GATE.el === el && !GATE.videoStarted) showGatePoster(); }, 2400);
     }
-    /* #11879 — Web Audio API fallback: decode the exact inline base64 MP3 bytes
-       into an AudioBuffer at splash init. On iPhone Safari/WKWebView, resuming
-       the AudioContext + BufferSource.start() synchronously inside the first
-       touch gesture is the reliable path when new Audio(dataURI).play() is
-       blocked, rejects, or the element is not ready yet. */
-    if (aSrc) {
-      try {
-        var WACtx = window.AudioContext || window.webkitAudioContext;
-        if (typeof WACtx === "function" && typeof window.atob === "function") {
-          waCtx = new WACtx();
-          var waComma = aSrc.indexOf(",");
-          var waB64 = waComma >= 0 ? aSrc.slice(waComma + 1) : "";
-          var waBin = window.atob(waB64);
-          var waBytes = new Uint8Array(waBin.length);
-          for (var wi = 0; wi < waBin.length; wi++) waBytes[wi] = waBin.charCodeAt(wi);
-          var waDone = function (buf) {
-            if (waBuf || done) return;
-            if (buf && buf.duration > 0.3) waBuf = buf;
-            /* decoded after the first tap already claimed the unlock, or the context is
-               already running (autoplay allowed): start Web Audio once. A suspended
-               context (iOS before any gesture) waits for the first tap. */
-            if (waBuf && !soundOn && !userMuted && !done && audioRejected &&
-                (firstTapClaimed || (waCtx && waCtx.state === "running"))) startWA();
-          };
-          var waFail = function () { waBuf = null; };
-          var waDec = waCtx.decodeAudioData(waBytes.buffer, waDone, waFail);
-          if (waDec && typeof waDec.then === "function") waDec.then(waDone, waFail);
-        }
-      } catch (eWA) { waCtx = null; waBuf = null; }
-    }
-    var waAvailable = function () { return !!(waCtx && waBuf); };
-    var stopWA = function () {
-      if (waSrc) {
-        var ws0 = waSrc; waSrc = null;
-        try { ws0.onended = null; } catch (eW1) {}
-        try { ws0.stop(); } catch (eW2) {}
-        try { ws0.disconnect(); } catch (eW3) {}
-      }
+    el.addEventListener("click", function (e) {
+      var t = e && e.target;
+      if (!t || !t.closest) return;
+      if (t.closest("#gate-card") || t.closest("#gate-sound")) return;
+      if (t.closest("#gate-video")) toggleGateSound();
+    });
+    GATE.timer = setTimeout(function () { GATE.timer = null; showGateCard(); }, GATE_CARD_DELAY_MS);
+    renderGateCard(true);
+    ensureAuthConfig(function () { renderGateCard(false); });
+    updateTopMask();
+    return el;
+  }
+  function closeLoginGate() {
+    if (!GATE.el || GATE.leaving) return;
+    GATE.leaving = true;
+    introMarkDone();
+    if (GATE.timer) { clearTimeout(GATE.timer); GATE.timer = null; }
+    var el = GATE.el;
+    try { el.classList.add("is-leaving"); } catch (e) {}
+    try { if (GATE.video) GATE.video.pause(); } catch (e2) {}
+    try {
+      var root = document.documentElement;
+      if (root && root.classList) root.classList.remove("gate-lock");
+    } catch (e3) {}
+    setTimeout(function () {
+      try { if (el.parentNode) el.parentNode.removeChild(el); } catch (e4) {}
+      GATE.el = null; GATE.video = null; GATE.card = null; GATE.soundBtn = null; GATE.poster = null;
+      GATE.muted = true; GATE.cardShown = false; GATE.leaving = false; GATE.mode = ""; GATE.idVal = "";
+      updateTopMask();
+    }, GATE_FADE_MS);
+  }
+  function gateLoginSuccess(idv, label) {
+    AUTH.appLoggedIn = true;
+    AUTH.loginUser = label || idv;
+    try {
+      if (label) window.localStorage.setItem(LOGIN_USER_KEY, label);
+      else window.localStorage.removeItem(LOGIN_USER_KEY);
+    } catch (e) {}
+    recordAccessLog("app_login", { name: label || idv });
+    closeLoginGate();
+    /* refresh the Home footer so the tiny 로그아웃 link appears right away */
+    try { if (state.view === "home") render(); } catch (eR) {}
+  }
+  function handleGateSubmit() {
+    if (AUTH.loginBusy || GATE.leaving) return;
+    var cfg = authNormalize(AUTH.config);
+    var hasApp = !!(cfg && authAppLoginValid(cfg.appLogin));
+    var errEl = $("#gate-error");
+    var setErr = function (msg) {
+      if (!errEl) return;
+      errEl.textContent = msg || "";
+      errEl.hidden = !msg;
+      try { errEl.classList.remove("gate-shake"); void errEl.offsetWidth; errEl.classList.add("gate-shake"); } catch (e) {}
     };
-    var stopAudioOnly = function () {
-      if (audio) { try { audio.pause(); } catch (eAo) {} }
-    };
-    var startWA = function () {
-      if (!waCtx || !waBuf || done) return false;
-      try {
-        introEnablePlaybackSession();   /* #12270 — audible even in iPhone Silent Mode (🔕) */
-        if (waCtx.state !== "running" && waCtx.state !== "closed" && typeof waCtx.resume === "function") {
-          /* #12270 — a context created before the gesture starts "suspended"
-             (or "interrupted") on iOS: resume it inside this gesture and make
-             sure a refused resume never leaves the UI claiming "sound on". */
-          try {
-            var wpr = waCtx.resume();
-            if (wpr && typeof wpr.then === "function") {
-              var wpr2 = wpr.then(function () {
-                /* resumed → the BufferSource queued by start() now plays */
-              }, function () {
-                if (done || activeBackend !== "wa") return;
-                soundOn = false; blocked = true; activeBackend = "";
-                setSoundUI(userMuted ? "off" : "blocked");
-              });
-              if (wpr2 && typeof wpr2.catch === "function") wpr2.catch(function () {});
-            } else if (wpr && typeof wpr.catch === "function") wpr.catch(function () {});
-          } catch (eWr) {}
-        }
-        stopAudioOnly();              /* #11879 — never let <audio> and Web Audio sound together */
-        stopWA();
-        playSeq++;                    /* invalidate any pending <audio>.play() attempt */
-        var wdur = (waBuf.duration > 0.3) ? waBuf.duration : (INTRO_HOLD_MS / 1000);
-        var wel = (introNow() - openedAt) / 1000;
-        var wfrom = (wel > 0.05 && wel < wdur - 0.35) ? wel : 0;
-        if (wel >= wdur - 0.35) holdForAudio(wdur); /* little left: play from 0 and hold briefly */
-        var src = waCtx.createBufferSource();
-        src.buffer = waBuf;
-        if (typeof waCtx.createGain === "function") {
-          var wg = waCtx.createGain();
-          wg.gain.value = INTRO_AUDIO_VOLUME;
-          src.connect(wg);
-          wg.connect(waCtx.destination);
-        } else {
-          src.connect(waCtx.destination);
-        }
-        src.onended = function () { if (waSrc === src) { waSrc = null; if (activeBackend === "wa") activeBackend = ""; } };
-        src.start(0, wfrom);
-        waSrc = src;
-        soundOn = true; blocked = false; activeBackend = "wa";
-        setSoundUI("on");
-        return true;
-      } catch (eWs) { return false; }
-    };
-    var setSoundUI = function (state) {
-      if (!soundBtn) return;
-      if (soundBtn.classList) {
-        if (state === "on") { soundBtn.classList.remove("is-blocked"); soundBtn.classList.add("is-on"); }
-        else if (state === "blocked") { soundBtn.classList.remove("is-on"); soundBtn.classList.add("is-blocked"); }
-        else { soundBtn.classList.remove("is-on"); soundBtn.classList.remove("is-blocked"); }
-      }
-      try { soundBtn.setAttribute("aria-pressed", state === "on" ? "true" : "false"); } catch (eS) {}
-      var ico = soundBtn.querySelector ? soundBtn.querySelector(".intro-sound-ico") : null;
-      if (ico) { try { ico.textContent = state === "off" ? "🔇" : "🔊"; } catch (eI) {} }
-    };
-    var audioDur = function () {
-      try { if (isFinite(audio.duration) && audio.duration > 0.3) return audio.duration; } catch (eD) {}
-      return INTRO_HOLD_MS / 1000;
-    };
-    var startHold = function () {
-      if (done || hold) return;
-      hold = setTimeout(function () { close(true); }, INTRO_HOLD_MS);
-    };
-    var holdForAudio = function (rest) {
-      if (done) return;
-      if (hold) { clearTimeout(hold); hold = null; }
-      hold = setTimeout(function () { close(true); }, Math.max(400, Math.round(rest * 1000) + 120));
-    };
-    var close = function (markDone) {
-      if (done) return;
-      done = true;
-      if (markDone !== false) introMarkDone();
-      if (hold) { clearTimeout(hold); hold = null; }
-      if (safety) { clearTimeout(safety); safety = null; }
-      /* #10133/#11879 — BOTH backends stop and rewind with the splash: never bleeds onto Home. */
-      playSeq++;
-      stopWA();
-      activeBackend = "";
-      soundOn = false;
-      if (audio) { try { audio.pause(); audio.currentTime = 0; } catch (eP) {} }
-      if (window.removeEventListener) window.removeEventListener("keydown", onKey, true);
-      if (root && root.classList) {
-        root.classList.remove("intro-lock");
-        /* #10181 — Home materialises (opacity 0→1, scale .985→1) while the splash dissolves */
-        if (root.classList.add) root.classList.add("intro-reveal");
-      }
-      overlay.classList.add("is-leaving");
-      setTimeout(function () {
-        if (overlay.parentNode && overlay.parentNode.removeChild) overlay.parentNode.removeChild(overlay);
-        if (root && root.classList && root.classList.remove) root.classList.remove("intro-reveal");
-        updateTopMask();
-      }, INTRO_FADE_MS);
-    };
-    var tryPlay = function () {
-      if (!audio || done) return;
-      introEnablePlaybackSession();   /* #12270 — audible even in iPhone Silent Mode (🔕) */
-      var seq = ++playSeq;
-      try {
-        var dur = audioDur();
-        var el = (introNow() - openedAt) / 1000;
-        var from = (el > 0.05 && el < dur - 0.35) ? el : 0;
-        /* #11879 — never seek before the data is ready: iOS Safari silently fails
-           when currentTime is written at readyState 0. */
-        if (from > 0 && audio.readyState >= 1) { try { audio.currentTime = from; } catch (eT) {} }
-        else if (el >= dur - 0.35) holdForAudio(dur); /* little left: replay from 0 and let it finish */
-        if (waSrc) stopWA();          /* #11879 — Web Audio and <audio> never sound together */
-        var pr = audio.play();
-        if (pr && typeof pr.then === "function") {
-          pr.then(function () {
-            if (seq !== playSeq) { try { audio.pause(); } catch (eStale) {} return; } /* a newer attempt (or Web Audio) owns the state (#11006/#11879) */
-            if (done) { try { audio.pause(); audio.currentTime = 0; } catch (eQ) {} return; }
-            stopWA();
-            audioRejected = false;
-            soundOn = true; blocked = false; userMuted = false; activeBackend = "audio"; setSoundUI("on");
-          }, function () {
-            if (seq !== playSeq) return;
-            if (done) return;
-            soundOn = false; blocked = true; audioRejected = true;
-            /* #11879 — <audio>.play() blocked/rejected → Web Audio takes over if decoded. */
-            if (!userMuted && waCtx && waBuf && startWA()) return;
-            setSoundUI(userMuted ? "off" : "blocked");
+    var idv = String(($("#gate-id") || {}).value || "").trim().toLowerCase();
+    var pw = String(($("#gate-password") || {}).value || "");
+    var label = String(($("#gate-name") || {}).value || "").trim().slice(0, 60);
+    if (!hasApp) {
+      var pw2 = String(($("#gate-pw2") || {}).value || "");
+      if (!/^[a-z0-9._-]{2,24}$/.test(idv)) { setErr(biText("gate.errId")); return; }
+      if (pw.length < 4) { setErr(biText("gate.errPw")); return; }
+      if (pw !== pw2) { setErr(biText("gate.errMatch")); return; }
+      AUTH.loginBusy = true;
+      var salt = authRandomSaltHex();
+      authHashPin("id:" + idv, salt, function (idHash) {
+        authHashPin("pw:" + pw, salt, function (passHash) {
+          var base = cfg || { updatedAt: 0 };
+          var next = Object.assign({}, base);
+          next.appLogin = { salt: salt, idHash: idHash, passHash: passHash };
+          next.updatedAt = Math.max(Date.now(), Number(base.updatedAt || 0) + 1);
+          persistAuthConfig(next, function (ok) {
+            AUTH.loginBusy = false;
+            if (!ok) toast(biText("auth.savedOffline"));
+            gateLoginSuccess(idv, label);
           });
+        });
+      });
+      return;
+    }
+    if (!idv || !pw) { setErr(biText("gate.errEmpty")); return; }
+    AUTH.loginBusy = true;
+    var a = cfg.appLogin;
+    authHashPin("id:" + idv, a.salt, function (idHash) {
+      authHashPin("pw:" + pw, a.salt, function (passHash) {
+        AUTH.loginBusy = false;
+        if (!authTimingSafeEqual(idHash, a.idHash) || !authTimingSafeEqual(passHash, a.passHash)) {
+          setErr(biText("gate.errWrong"));
+          var inp = $("#gate-password");
+          if (inp) { inp.value = ""; try { inp.focus(); } catch (e) {} }
+          return;
+        }
+        gateLoginSuccess(idv, label);
+      });
+    });
+  }
+  function appLogout() {
+    AUTH.appLoggedIn = false;
+    AUTH.sessionRole = null;
+    AUTH.loginUser = "";
+    state.sheetEdit.on = false;
+    closeZoom();
+    goHome();
+    try { window.__SHINSUNG_INTRO_DONE__ = false; } catch (e) {}
+    if (GATE.el) { try { GATE.el.classList.remove("is-leaving"); } catch (e2) {} }
+    openLoginGate();
+  }
+  /* initIntroSplash() is kept as the boot entry point (sw v18 login gate). */
+  function initIntroSplash() {
+    return openLoginGate();
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     SHIN-AI — built-in multilingual AI chat box
+     (#13208 / #13213 / #13252 "SHIN-AI" / #13385 + #13397 mascot)
+     • Floating 🤖 mascot button (bottom-right, safe-area aware, hidden in print)
+       opening a SHIN-AI chat drawer.
+     • All 21 i18n languages + auto-detect Korean / Bangla / English / Roman
+       Banglish (and the other scripts' own ranges).
+     • Free built-in Smart Engine (no API key): any of the 353 items and
+       71–90호기 — 고무주입량, 가황시간, 차지시간, 사출시간, 금형개방시간, 온도,
+       압력, 노즐, 설비명, 재질, 금형 사진 count, Aa0 mold count, last updated
+       time, total item count — with a chip to jump straight to the sheet.
+     • STRICT edit boundary (#13181): inside Data Center (Master PIN unlocked)
+       natural edit commands show a before → after card and, on Confirm, save
+       through the existing patch/Firebase sync (+ chat_edit log). Outside
+       Data Center edits are politely refused — ZERO edits happen there.
+     • Optional free Gemini API key (Owner settings) upgrades open questions
+       to any language in the world; empty by default, zero hardcoded key.
+     ═══════════════════════════════════════════════════════════════ */
+  var AI_MASCOT_SRC = "shin_ai_mascot.jpg";
+  var AI_UI = { open: false, msgs: [], busy: false, pending: null, seq: 0, inited: false };
+  var AI_PHR = {
+    ko: { none: "기록 없음", askMachine: "호기를 알려주세요 (71–90호기)", askItem: "아이템 번호를 알려주세요", total: "전체 아이템", photos: "금형 사진 있는 아이템", molds: "몰드", editPreview: "변경 확인", parseFail: "질문을 이해하지 못했어요. 예: 2520431 82호기 가황시간", same: "모든 몰드 동일", moldAsk: "몇 번 몰드인지 알려주세요 (예: 1호)", needMold: "몰드 번호를 함께 적어 주세요 (예: 2520431 1호 82호기 가황시간 350)" },
+    bn: { none: "রেকর্ড নেই", askMachine: "হোগি (মেশিন) বলুন (71–90호기)", askItem: "আইটেম নম্বর বলুন", total: "মোট আইটেম", photos: "মোল্ড ফটো আছে যেসব আইটেমে", molds: "মোল্ড", editPreview: "পরিবর্তন নিশ্চিত করুন", parseFail: "প্রশ্ন বুঝতে পারিনি। যেমন: 2520431 82호기 가황시간", same: "সব মোল্ডে একই", moldAsk: "কোন নম্বর মোল্ড বলুন (যেমন: 1호)", needMold: "মোল্ড নম্বরটাও লিখুন (যেমন: 2520431 1호 82호기 가황시간 350)" },
+    en: { none: "No record", askMachine: "Which machine? (71–90호기)", askItem: "Please give the item number", total: "Total items", photos: "Items with mold photo", molds: "Molds", editPreview: "Confirm change", parseFail: "I could not understand. Example: 2520431 82호기 가황시간", same: "same for all molds", moldAsk: "Which mold number? (e.g. 1호)", needMold: "Add the mold number too (e.g. 2520431 1호 82호기 가황시간 350)" },
+    id: { none: "Belum ada data", askMachine: "Sebutkan mesinnya (71–90호기)", askItem: "Sebutkan nomor item", total: "Total item", photos: "Item dengan foto cetakan", molds: "Cetakan", editPreview: "Konfirmasi perubahan", parseFail: "Saya tidak paham. Contoh: 2520431 82호기 가황시간", same: "sama untuk semua cetakan", moldAsk: "Nomor cetakan berapa? (mis. 1호)", needMold: "Tulis juga nomor cetakan (mis. 2520431 1호 82호기 가황시간 350)" },
+    vi: { none: "Chưa có dữ liệu", askMachine: "Cho biết máy nào (71–90호기)", askItem: "Hãy cho biết mã hàng", total: "Tổng số mặt hàng", photos: "Mặt hàng có ảnh khuôn", molds: "Khuôn", editPreview: "Xác nhận thay đổi", parseFail: "Tôi không hiểu. Ví dụ: 2520431 82호기 가황시간", same: "giống nhau mọi khuôn", moldAsk: "Số khuôn nào? (vd. 1호)", needMold: "Ghi thêm số khuôn (vd. 2520431 1호 82호기 가황시간 350)" },
+    th: { none: "ไม่มีข้อมูล", askMachine: "ระบุเครื่อง (71–90호기)", askItem: "ระบุรหัสสินค้า", total: "สินค้าทั้งหมด", photos: "สินค้าที่มีรูปแม่พิมพ์", molds: "แม่พิมพ์", editPreview: "ยืนยันการเปลี่ยนแปลง", parseFail: "ไม่เข้าใจคำถาม ตัวอย่าง: 2520431 82호기 가황시간", same: "เท่ากันทุกแม่พิมพ์", moldAsk: "แม่พิมพ์เบอร์อะไร (เช่น 1호)", needMold: "ระบุเบอร์แม่พิมพ์ด้วย (เช่น 2520431 1호 82호기 가황시간 350)" },
+    tl: { none: "Walang record", askMachine: "Sabihin ang machine (71–90호기)", askItem: "Ibigay ang item number", total: "Kabuuang item", photos: "Items na may mold photo", molds: "Molds", editPreview: "Kumpirmahin ang pagbabago", parseFail: "Hindi ko naintindihan. Hal.: 2520431 82호기 가황시간", same: "pareho sa lahat ng mold", moldAsk: "Anong mold number? (hal. 1호)", needMold: "Isama ang mold number (hal. 2520431 1호 82호기 가황시간 350)" },
+    ne: { none: "रेकर्ड छैन", askMachine: "मेसिन बताउनुहोस् (71–90호기)", askItem: "आइटम नम्बर दिनुहोस्", total: "कुल आइटम", photos: "मोल्ड फोटो भएका आइटम", molds: "मोल्ड", editPreview: "परिवर्तन पुष्टि गर्नुहोस्", parseFail: "प्रश्न बुझिन। जस्तै: 2520431 82호기 가황시간", same: "सबै मोल्डमा उही", moldAsk: "कुन मोल्ड नम्बर? (जस्तै 1호)", needMold: "मोल्ड नम्बर पनि लेख्नुहोस् (जस्तै 2520431 1호 82호기 가황시간 350)" },
+    km: { none: "គ្មានទិន្នន័យ", askMachine: "ប្រាប់ម៉ាស៊ីន (71–90호기)", askItem: "ប្រាប់លេខទំនិញ", total: "ទំនិញសរុប", photos: "ទំនិញដែលមានរូបពុម្ព", molds: "ពុម្ព", editPreview: "បញ្ជាក់ការផ្លាស់ប្តូរ", parseFail: "ខ្ញុំមិនយល់។ ឧ.: 2520431 82호기 가황시간", same: "ដូចគ្នាគ្រប់ពុម្ព", moldAsk: "ពុម្ពលេខប៉ុន្មាន? (ឧ. 1호)", needMold: "សូមប្រាប់លេខពុម្ពផង (ឧ. 2520431 1호 82호기 가황시간 350)" },
+    my: { none: "မှတ်တမ်းမရှိပါ", askMachine: "မစ်ရှင်း အမှတ် ပြောပါ (71–90호기)", askItem: "ပစ္စည်းနံပါတ် ပြောပါ", total: "ပစ္စည်းစုစုပေါင်း", photos: "မှိုဓာတ်ပုံရှိသော ပစ္စည်းများ", molds: "မှို", editPreview: "ပြောင်းလဲမှု အတည်ပြုပါ", parseFail: "နားမလည်ပါ။ ဥပမာ: 2520431 82호기 가황시간", same: "မှိုအားလုံး တူညီသည်", moldAsk: "မှိုအမှတ် ဘယ်ဟာ? (ဥပမာ 1호)", needMold: "မှိုအမှတ်ပါ ထည့်ပေးပါ (ဥပမာ 2520431 1호 82호기 가황시간 350)" },
+    si: { none: "වාර්තා නැත", askMachine: "යන්ත්‍රය කියන්න (71–90호기)", askItem: "භාණ්ඩ අංකය කියන්න", total: "මුළු භාණ්ඩ", photos: "අච්චු ඡායාරූප ඇති භාණ්ඩ", molds: "අච්චු", editPreview: "වෙනස්කම තහවුරු කරන්න", parseFail: "මට තේරුණේ නැත. උදා: 2520431 82호기 가황시간", same: "සියලු අච්චුවලට සමානයි", moldAsk: "අච්චු අංකය කුමක්ද? (උදා. 1호)", needMold: "අච්චු අංකයත් ලියන්න (උදා. 2520431 1호 82호기 가황시간 350)" },
+    ur: { none: "ریکارڈ نہیں", askMachine: "مشین بتائیں (71–90호기)", askItem: "آئٹم نمبر بتائیں", total: "کل آئٹمز", photos: "مولڈ تصویر والے آئٹمز", molds: "مولڈ", editPreview: "تبدیلی کی تصدیق کریں", parseFail: "سمجھ نہیں آیا۔ مثلاً: 2520431 82호기 가황시간", same: "تمام مولڈ میں یکساں", moldAsk: "مولڈ نمبر کون سا ہے؟ (مثلاً 1호)", needMold: "مولڈ نمبر بھی لکھیں (مثلاً 2520431 1호 82호기 가황시간 350)" },
+    zh: { none: "暂无记录", askMachine: "请说几号机 (71–90호기)", askItem: "请说品番", total: "全部品项", photos: "有模具照片的品项", molds: "模具", editPreview: "确认更改", parseFail: "没听懂。例如：2520431 82호기 가황시간", same: "所有模具相同", moldAsk: "模具号是多少？(例如 1호)", needMold: "请同时写上模具号 (例如 2520431 1호 82호기 가황시간 350)" },
+    ru: { none: "Нет данных", askMachine: "Укажите машину (71–90호기)", askItem: "Укажите номер изделия", total: "Всего изделий", photos: "Изделия с фото пресс-формы", molds: "Пресс-форма", editPreview: "Подтвердить изменение", parseFail: "Не понял. Пример: 2520431 82호기 가황시간", same: "одинаково для всех форм", moldAsk: "Какой номер формы? (напр. 1호)", needMold: "Укажите и номер формы (напр. 2520431 1호 82호기 가황시간 350)" },
+    uz: { none: "Yozuv yo'q", askMachine: "Mashinani ayting (71–90호기)", askItem: "Buyum raqamini ayting", total: "Jami buyum", photos: "Qolip rasmi bor buyumlar", molds: "Qolip", editPreview: "O'zgarishni tasdiqlash", parseFail: "Tushunmadim. Masalan: 2520431 82호기 가황시간", same: "barcha qoliplarda bir xil", moldAsk: "Qolip raqami nechchi? (mas. 1호)", needMold: "Qolip raqamini ham yozing (mas. 2520431 1호 82호기 가황시간 350)" },
+    kk: { none: "Жазба жоқ", askMachine: "Машинаны айтыңыз (71–90호기)", askItem: "Бұйым нөмірін айтыңыз", total: "Барлық бұйым", photos: "Қалып суреті бар бұйымдар", molds: "Қалып", editPreview: "Өзгерісті растау", parseFail: "Түсінбедім. Мысалы: 2520431 82호기 가황시간", same: "барлық қалыпта бірдей", moldAsk: "Қалып нөмірі қанша? (мыс. 1호)", needMold: "Қалып нөмірін де жазыңыз (мыс. 2520431 1호 82호기 가황시간 350)" },
+    ky: { none: "Жазу жок", askMachine: "Машинаны айтыңыз (71–90호기)", askItem: "Буюм номерин айтыңыз", total: "Бардык буюм", photos: "Калып сүрөтү бар буюмдар", molds: "Калып", editPreview: "Өзгөрүүнү ырастоо", parseFail: "Түшүнбөдүм. Мис.: 2520431 82호기 가황시간", same: "бардык калыпта бирдей", moldAsk: "Калып номери канча? (мис. 1호)", needMold: "Калып номерин да жазыңыз (мис. 2520431 1호 82호기 가황시간 350)" },
+    tg: { none: "Сабт нест", askMachine: "Мошинро гӯед (71–90호기)", askItem: "Рақами маҳсулотро гӯед", total: "Ҳамагӣ маҳсулот", photos: "Маҳсулоти сурати қолабдор", molds: "Қолаб", editPreview: "Тасдиқи тағйирот", parseFail: "Нафаҳмидам. Масалан: 2520431 82호기 가황시간", same: "дар ҳамаи қолабҳо якхела", moldAsk: "Рақами қолаб чист? (мас. 1호)", needMold: "Рақами қолабро низ нависед (мас. 2520431 1호 82호기 가황시간 350)" },
+    lo: { none: "ບໍ່ມີຂໍ້ມູນ", askMachine: "ບອກເຄື່ອງຈັກ (71–90호기)", askItem: "ບອກເລກສິນຄ້າ", total: "ສິນຄ້າທັງໝົດ", photos: "ສິນຄ້າທີ່ມີຮູບແມ່ພິມ", molds: "ແມ່ພິມ", editPreview: "ຢືນຢັນການປ່ຽນແປງ", parseFail: "ບໍ່ເຂົ້າໃຈ. ເຊັ່ນ: 2520431 82호기 가황시간", same: "ຄືກັນທຸກແມ່ພິມ", moldAsk: "ແມ່ພິມເບີຫຍັງ? (ເຊັ່ນ 1호)", needMold: "ຂຽນເບີແມ່ພິມນຳ (ເຊັ່ນ 2520431 1호 82호기 가황시간 350)" },
+    mn: { none: "Бичлэг байхгүй", askMachine: "Машинаа хэлнэ үү (71–90호기)", askItem: "Бүтээгдэхүүний дугаарыг хэлнэ үү", total: "Нийт бүтээгдэхүүн", photos: "Хэвний зурагтай бүтээгдэхүүн", molds: "Хэв", editPreview: "Өөрчлөлтийг баталгаажуулах", parseFail: "Ойлгосонгүй. Жишээ: 2520431 82호기 가황시간", same: "бүх хэвэд ижил", moldAsk: "Хэвний дугаар хэд вэ? (жишээ 1호)", needMold: "Хэвний дугаарыг мөн бичнэ үү (жишээ 2520431 1호 82호기 가황시간 350)" },
+    tet: { none: "Lai iha rejistu", askMachine: "Fó hatene mákina (71–90호기)", askItem: "Fó hatene number item", total: "Item tomak", photos: "Item ho foto mold", molds: "Mold", editPreview: "Konfirma mudansa", parseFail: "Ha'u la komprende. Ezemplu: 2520431 82호기 가황시간", same: "hanesan iha mold hotu", moldAsk: "Mold number hira? (ez. 1호)", needMold: "Hakerek mós mold number (ez. 2520431 1호 82호기 가황시간 350)" }
+  };
+
+  function aiPhrases(lang) { return AI_PHR[lang] || AI_PHR.en; }
+  function aiPackLabel(lang, key) {
+    var p = packOf(lang) || {};
+    var v = p[key];
+    if (v == null || v === "") v = packOf("ko")[key] || "";
+    return String(v);
+  }
+  /* Auto-detect the message language (Korean / Bangla / English / Roman Banglish
+     + the other scripts of the 21 packs). */
+  var AI_BANGLISH_RE = /\b(koto|kemon|kivabe|korbo|korte|kore|koren|bolo|bolen|amar|apnar|hobe|hoy|ache|ase|nai|koy|koyta|kotota|kon|konti|kothay|khojo|dekhao|bujhte|bujh|chai|likhe|likhen|seta|eta|oita|mashin|gucate|guchate|guchan|guchiye|moldgulo|dam|kotha|proyojon|lagbe|kemon|hoyni|koredey|daw|dao)\b/i;
+  var AI_EN_QUESTION_RE = /\b(what|how|which|who|where|when|why|is|are|the|of|for|and|please|show|tell|give|count|total|list|many|much|time|temp|temperature|pressure|nozzle|equipment|material|cure|charge|injection|mold|machine|number|value)\b/i;
+  function aiDetectLang(text) {
+    var t = String(text || "");
+    var hasHangul = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(t);
+    /* other writing systems win over Hangul (workers often type the Korean
+       field name from the sheet next to their own language) */
+    if (/[\u0980-\u09FF]/.test(t)) return "bn";
+    if (/[\u0E00-\u0E7F]/.test(t)) return "th";
+    if (/[\u1780-\u17FF]/.test(t)) return "km";
+    if (/[\u1000-\u109F]/.test(t)) return "my";
+    if (/[\u0D80-\u0DFF]/.test(t)) return "si";
+    if (/[\u0600-\u06FF]/.test(t)) return "ur";
+    if (/[\u4E00-\u9FFF]/.test(t)) return "zh";
+    if (/[\u0400-\u04FF]/.test(t)) {
+      if (/[қғңұүһ]/i.test(t)) return "kk";
+      if (/[өүң]/i.test(t)) return "ky";
+      if (/[ғӣқӯҳҷ]/i.test(t)) return "tg";
+      return "ru";
+    }
+    if (/[\u0E80-\u0EFF]/.test(t)) return "lo";
+    if (/[\u0900-\u097F]/.test(t)) return "ne";
+    /* Latin script */
+    if (/[ăâđêôơư]/i.test(t) || /[ạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(t)) return "vi";
+    if (AI_BANGLISH_RE.test(t)) return "bn";
+    if (/\b(berapa|bagaimana|tolong|saya|apa yang|berapa banyak|mesin|suhu|tekanan|semua|jumlah)\b/i.test(t)) return "id";
+    if (/\b(ha'u|ninia|ita|favor|husu|sira|hotu|la iha|o'ba)\b/i.test(t)) return "tet";
+    if (/\b(ilang|paano|magkano|sino|saan|ang mga|kabuuang)\b/i.test(t)) return "tl";
+    if (/\b(qanday|necha|qancha|bormi|qayerda)\b/i.test(t)) return "uz";
+    if (hasHangul) {
+      if (/[A-Za-z]/.test(t) && AI_EN_QUESTION_RE.test(t) && !/호기|아이템/.test(t.replace(/호기/g, ""))) return "en";
+      if (/[A-Za-z]/.test(t) && AI_EN_QUESTION_RE.test(t)) return "en";
+      return "ko";
+    }
+    return "";
+  }
+  function aiReplyLang(text) {
+    var d = aiDetectLang(text);
+    if (d && PACKS[d]) return d;
+    if (uiLang && uiLang !== "ko" && PACKS[uiLang]) return uiLang;
+    return "en";
+  }
+  function aiItemIndex() {
+    var m = {};
+    ITEMS.forEach(function (it) {
+      [it.code, it.sheet].forEach(function (raw) {
+        var k = normalizeCode(raw);
+        if (!k) return;
+        var arr = m[k] || (m[k] = []);
+        if (arr.indexOf(it) < 0) arr.push(it);
+      });
+      var fk = familyKey(it.code);
+      if (fk) { var arr2 = m[fk] || (m[fk] = []); if (arr2.indexOf(it) < 0) arr2.push(it); }
+    });
+    return m;
+  }
+  function aiFindMachine(q) {
+    var s = String(q || "");
+    var m = /(?:^|[^0-9])(\d{1,2})\s*호\s*기/.exec(s);
+    if (m && isValidMachineNo(Number(m[1]))) return Number(m[1]);
+    m = /(?:호기|hogi|machine|mashin|মেশিন|मेसिन|машин[аы]?|เครื่อง|mesin|máquina)\s*[:#]?\s*(\d{1,2})/i.exec(s);
+    if (m && isValidMachineNo(Number(m[1]))) return Number(m[1]);
+    var all = s.match(/(?:^|[^0-9])(\d{2})(?:[^0-9]|$)/g) || [];
+    for (var i = 0; i < all.length; i++) {
+      var n = Number(String(all[i]).replace(/[^0-9]/g, ""));
+      if (isValidMachineNo(n)) return n;
+    }
+    return 0;
+  }
+  function aiFindCode(q) {
+    var toks = String(q || "").replace(/[()\[\],;:!?"']/g, " ").split(/\s+/).filter(Boolean);
+    var idx = aiItemIndex();
+    var best = null;
+    for (var i = 0; i < toks.length; i++) {
+      var t = toks[i];
+      if (!t || !/[A-Za-z0-9]/.test(t)) continue;
+      if (/^\d{2}$/.test(t) && isValidMachineNo(Number(t))) continue;
+      var nt = normalizeCode(t);
+      if (nt.length < 4) continue;
+      var rows = idx[nt] || null;
+      if (!rows) {
+        var tt = typoKey(t);
+        if (tt.length >= 5) {
+          var keys = Object.keys(idx);
+          for (var k = 0; k < keys.length; k++) {
+            if (typoKey(keys[k]) === tt) { rows = idx[keys[k]]; break; }
+          }
+        }
+      }
+      if (!rows || !rows.length) continue;
+      if (!best || rows.length > best.rows.length) best = { raw: t, rows: rows.slice() };
+    }
+    return best;
+  }
+  var AI_FIELDS = [
+    { id: "rubberInj", kind: "cond", key: "rubberInj", k: "cf.rubberInj", al: ["고무주입량", "고무 주입량", "주입량", "rubber injection", "rubber injection amount", "rubberinj", "rubber amount", "gomu", "রাবার ইনজেকশন", "রাবার পরিমাণ", "রাবার", "ইনজেকশন"] },
+    { id: "cureTime", kind: "p1", key: "cureTime", k: "sl.cureTime", al: ["가황시간", "성형시간", "cure time", "curetime", "curing time", "cure", "ভালকানাইজেশন", "ভালকানাইজেশন সময়", "কিউর টাইম", "কিউর", "গরম করার সময়", "পাকানোর সময়"] },
+    { id: "chargeTime", kind: "p1", key: "chargeTime", k: "sl.chargeTime", al: ["차지시간", "charge time", "chargetime", "চার্জ টাইম", "চার্জ সময়", "চার্জ"] },
+    { id: "injectionTime", kind: "p1", key: "injectionTime", k: "sl.injTime", al: ["사출시간", "injection time", "injectiontime", "inj time", "ইনজেকশন টাইম", "ইনজেকশন সময়"] },
+    { id: "moldOpenTime", kind: "p1", key: "moldOpenTime", k: "sl.moldOpenTime", al: ["금형개방시간", "개방시간", "mold open time", "moldopen", "mold open", "মোল্ড ওপেন টাইম", "মোল্ড খোলার সময়"] },
+    { id: "gasVent", kind: "p1", key: "gasVent", k: "sl.gasVent", al: ["가스빼기시간", "가스 배출", "gas vent", "gasvent"] },
+    { id: "heatUpper", kind: "p1", key: "heatUpper", k: "se.heatUpper", al: ["상열판", "heat upper", "upper heat", "upperplate"] },
+    { id: "heatLower", kind: "p1", key: "heatLower", k: "se.heatLower", al: ["하열판", "heat lower", "lower heat", "lowerplate"] },
+    { id: "moldTempUpper", kind: "p1", key: "moldTempUpper", k: "se.moldTempUpper", al: ["상금형", "금형상", "mold temp upper", "upper mold"] },
+    { id: "moldTempLower", kind: "p1", key: "moldTempLower", k: "se.moldTempLower", al: ["하금형", "금형하", "mold temp lower", "lower mold"] },
+    { id: "chamberTemp", kind: "p1", key: "chamberTemp", k: "sl.chamberTemp", al: ["챔버", "chamber"] },
+    { id: "sprueTemp", kind: "p1", key: "sprueTemp", k: "sl.sprueTemp", al: ["스크류", "스쿠류", "스프루", "screw", "sprue"] },
+    { id: "injectionPressure", kind: "p1", key: "injectionPressure", k: "sl.injPressure", al: ["사출메인압력", "메인압력", "사출압력", "injection pressure", "main pressure", "injectionpressure"] },
+    { id: "nozzle", kind: "p1", key: "nozzle", k: "sl.nozzle", al: ["노즐", "노즐파이", "nozzle", "নজল", "নোজল"] },
+    { id: "equipment", kind: "p1", key: "equipment", k: "sl.equipment", al: ["설비명", "설비", "장비명", "장비", "equipment", "মেশিনের নাম", "যন্ত্রপাতি", "যন্ত্রের নাম"] },
+    { id: "material", kind: "p1", key: "material", k: "sl.material", al: ["재질", "고무재질", "material", "rubber material", "রাবার ম্যাটেরিয়াল", "মেটেরিয়াল"] }
+  ];
+  var AI_TEMP_IDS = ["heatUpper", "heatLower", "moldTempUpper", "moldTempLower", "chamberTemp", "sprueTemp"];
+  function aiFieldById(id) { for (var i = 0; i < AI_FIELDS.length; i++) if (AI_FIELDS[i].id === id) return AI_FIELDS[i]; return null; }
+  function aiMatchFields(q) {
+    var s = " " + String(q || "").toLowerCase() + " ";
+    var hits = [];
+    AI_FIELDS.forEach(function (f) {
+      for (var i = 0; i < f.al.length; i++) {
+        var a = f.al[i].toLowerCase();
+        if (a.length >= 2 && s.indexOf(a) >= 0) { hits.push(f); return; }
+      }
+    });
+    if (hits.length) return hits;
+    if (/온도|temperature|তাপমাত্রা|tampar|temp/i.test(s)) {
+      return AI_TEMP_IDS.map(aiFieldById).filter(Boolean);
+    }
+    if (/압력|pressure|চাপ/.test(s)) return [aiFieldById("injectionPressure")];
+    return [];
+  }
+  function aiValueOf(itemId, field, machine) {
+    if (field.kind === "p1") {
+      var vals = buildEditorStdInit(itemId, machine);
+      var v = vals[field.key];
+      return v == null ? "" : String(v).trim();
+    }
+    if (field.kind === "cond") {
+      var cond = getCondition(itemId);
+      var m = machine ? machine : pickInitialCondMachine(cond);
+      var row = (cond.byMachine && cond.byMachine[String(m)]) || {};
+      var v2 = row[field.key];
+      return v2 == null ? "" : String(v2).trim();
+    }
+    return "";
+  }
+  function aiMachineFits(it, machine) {
+    if (!machine) return true;
+    if (inMachineRange(it.source, machine)) return true;
+    if (Array.isArray(it.machineRange) && it.machineRange.indexOf(machine) >= 0) return true;
+    return false;
+  }
+  function aiMoldNumOf(c) {
+    if (c && c.moldNumber != null) return Number(c.moldNumber);
+    return Number(familyMoldOf(c) || sourceMoldOf(c) || 0);
+  }
+  function aiFindMoldToken(q) {
+    var s2 = String(q || "").replace(/\d{1,2}\s*호\s*기/g, " ");
+    var m = /(?:^|[^0-9])(\d{1,2})\s*(?:호|번|번\s*몰드|번째)?(?!\s*기)/.exec(s2);
+    if (!m) return 0;
+    var n = Number(m[1]);
+    return (n >= 1 && n <= 40) ? n : 0;
+  }
+  function aiClassify(q, machine) {
+    var codeHit = aiFindCode(q);
+    var rows = codeHit ? codeHit.rows : [];
+    if (rows.length && machine) {
+      var filtered = rows.filter(function (it) { return aiMachineFits(it, machine); });
+      if (filtered.length) rows = filtered;
+    }
+    var fam = codeHit ? findFamilyChoices(codeHit.raw, machine) : null;
+    var choices = (fam && fam.choices && fam.choices.length) ? fam.choices : null;
+    if (choices && machine) {
+      var fch = choices.filter(function (c) { return aiMachineFits(c, machine); });
+      if (fch.length) choices = fch;
+    }
+    var mold = aiFindMoldToken(q);
+    if (choices && mold && choices.length > 1) {
+      var mc = choices.filter(function (c) { return aiMoldNumOf(c) === mold; });
+      if (mc.length) choices = mc;
+    }
+    return { codeHit: codeHit, rows: rows, choices: choices, machine: machine, mold: mold };
+  }
+  function aiShortItemName(it) {
+    var n = clean(it.name || "");
+    return n;
+  }
+  function aiMoldText(c) {
+    var n = c.moldNumber != null ? c.moldNumber : (familyMoldOf(c) || sourceMoldOf(c) || 1);
+    return n + "호";
+  }
+  function aiChipOpenHtml(act, itemId, machine, label, mold) {
+    return '<button type="button" class="ai-chip" data-action="ai-chip" data-ai-act="' + attr(act) + '" data-ai-item="' + attr(itemId) + '" data-ai-machine="' + attr(machine || 0) + '"' + (mold != null ? ' data-ai-mold="' + attr(mold) + '"' : '') + '>' + esc(label) + '</button>';
+  }
+  function aiBuildValueCard(cls, fields, machine, lang) {
+    var P = aiPhrases(lang);
+    var items = cls.choices ? cls.choices.map(function (c) { return { id: Number(c.id), mold: aiMoldText(c), code: c.code, name: c.name }; })
+      : cls.rows.map(function (it) { return { id: it.id, mold: (familyMoldOf(it) || sourceMoldOf(it) || 1) + "호", code: it.code, name: it.name }; });
+    if (!items.length) return null;
+    var head = '';
+    var lines = '';
+    var chips = "";
+    var machineTxt = machine ? (machine + "호기") : "";
+    if (items.length === 1) {
+      var it0 = items[0];
+      head = '<div class="ai-card-head"><b class="ai-code">' + esc(it0.code) + '</b>' + (it0.name ? ' <span class="ai-name">' + esc(clean(it0.name)) + '</span>' : '') + (machineTxt ? ' <span class="ai-mach">' + esc(machineTxt) + '</span>' : '') + '</div>';
+      fields.forEach(function (f) {
+        var v = aiValueOf(it0.id, f, machine);
+        lines += '<li class="ai-li"><span class="ai-k">' + esc(aiPackLabel(lang, f.k)) + '</span><span class="ai-v' + (v ? '' : ' is-none') + '">' + esc(v || P.none) + '</span></li>';
+      });
+      chips += aiChipOpenHtml("open-p1", it0.id, machine, "📄 " + aiPackLabel(lang, "std.title"), it0.mold);
+      chips += aiChipOpenHtml("open-p2", it0.id, machine, "✅ " + aiPackLabel(lang, "cs.title"), it0.mold);
+      chips += aiChipOpenHtml("open-detail", it0.id, machine, "🔎 " + aiPackLabel(lang, "detail.fullTable"), it0.mold);
+    } else {
+      head = '<div class="ai-card-head"><b class="ai-code">' + esc(clean(cls.codeHit.raw)) + '</b>' + (machineTxt ? ' <span class="ai-mach">' + esc(machineTxt) + '</span>' : '') + ' <span class="ai-mach">' + esc(items.length + " × " + P.molds) + '</span></div>';
+      fields.forEach(function (f) {
+        var vals = items.map(function (it) { return aiValueOf(it.id, f, machine); });
+        var uniq = [];
+        vals.forEach(function (v) { if (uniq.indexOf(v) < 0) uniq.push(v); });
+        if (uniq.length === 1) {
+          lines += '<li class="ai-li"><span class="ai-k">' + esc(aiPackLabel(lang, f.k)) + '</span><span class="ai-v' + (uniq[0] ? '' : ' is-none') + '">' + esc(uniq[0] || P.none) + ' <small class="ai-same">(' + esc(P.same) + ')</small></span></li>';
         } else {
-          stopWA();
-          audioRejected = false;
-          soundOn = true; blocked = false; activeBackend = "audio"; setSoundUI("on");
+          lines += '<li class="ai-li ai-li-multi"><span class="ai-k">' + esc(aiPackLabel(lang, f.k)) + '</span><span class="ai-v">' +
+            items.map(function (it, i2) { return '<span class="ai-mv"><b>' + esc(it.mold) + '</b> ' + esc(vals[i2] || P.none) + '</span>'; }).join("") + '</span></li>';
         }
-      } catch (e) {
-        soundOn = false; blocked = true; audioRejected = true;
-        if (!userMuted && waCtx && waBuf && startWA()) return;
-        setSoundUI(userMuted ? "off" : "blocked");
-      }
-    };
-    var unlockSound = function () {
-      if (done || soundOn) return;
-      unlockTries++;
-      /* #12270 — iPhone Silent Mode (🔕): switch the audio session to "playback"
-         first, then resume the AudioContext SYNCHRONOUSLY inside the gesture
-         (iOS only accepts resume + BufferSource.start() in the same gesture
-         task), then pick the reliable backend: Web Audio when <audio>.play()
-         was blocked/rejected or the element is not ready yet (readyState < 1);
-         otherwise HTMLAudio first, whose rejection handler falls back to WA. */
-      introEnablePlaybackSession();
-      if (waCtx && typeof waCtx.resume === "function" && waCtx.state !== "running" && waCtx.state !== "closed") {
-        try {
-          var ure = waCtx.resume();
-          if (ure && typeof ure.then === "function") {
-            var ure2 = ure.then(function () {
-              /* #12270 — resume completed after the synchronous attempt: if
-                 nothing is sounding yet (e.g. only <audio> was tried and stayed
-                 silent), start Web Audio now so the tap is never silently lost. */
-              if (!done && !soundOn && !userMuted && !waSrc && activeBackend !== "audio" &&
-                  waCtx && waBuf && waCtx.state === "running") startWA();
-            }, function () {
-              /* #12270 — resume refused: fall back cleanly to <audio>. */
-              if (!done && !soundOn && !userMuted && audio && activeBackend !== "audio") tryPlay();
-            });
-            if (ure2 && typeof ure2.catch === "function") ure2.catch(function () {});
-          } else if (ure && typeof ure.catch === "function") ure.catch(function () {});
-        } catch (eUr) {}
-      }
-      if (waCtx && waBuf && (blocked || !audio || audio.readyState < 1)) {
-        if (startWA()) return;
-      }
-      if (audio) tryPlay();
-      else if (waCtx && waBuf) startWA();
-    };
-    var lastSoundAct = 0;
-    var onSoundAct = function (e) {
-      if (e) {
-        if (e.stopPropagation) e.stopPropagation(); /* tapping 🔊 never skips the intro */
-        if (e.preventDefault) e.preventDefault();
-      }
-      if ((!audio && !waAvailable()) || done) return;
-      var now = introNow();
-      if (now - lastSoundAct < 400) return;
-      lastSoundAct = now;
-      if (soundOn) {
-        /* #11879 — mute: stop whichever backend is playing (never bleeds onto Home) */
-        playSeq++;
-        stopWA();
-        if (audio) { try { audio.pause(); } catch (eP2) {} }
-        soundOn = false; userMuted = true; blocked = false; activeBackend = ""; setSoundUI("off");
-        return;
-      }
-      userMuted = false;
-      unlockSound();
-    };
-    /* #11006/#12270/#12302 — the FIRST tap ANYWHERE on the splash unlocks the
-       blocked intro sound (not only the 🔊 pill) and keeps the splash open so
-       the full sound is heard; a later tap (after SAME_TAP_MS) or ✕ Skip /
-       Esc closes it.
-       REAL-iPHONE FIX (#12302): iOS only treats touchend / click as a valid
-       audio gesture. The old pointerdown/touchstart pre-call ran unlockSound()
-       too early (setting soundOn while the context was still suspended and
-       burning the first-tap window), so tapping anywhere played NOTHING while
-       the 🔊 소리 button worked 100%. Now only touchend / click drive the tap
-       and they run the EXACT same synchronous unlockSound() path as the button. */
-    var SAME_TAP_MS = 450;
-    var firstTapClaimed = false, firstTapAt = 0, lastOverlayAct = 0;
-    var isControlTarget = function (t) {
-      if (!t) return false;
-      if (t === soundBtn || t === skipBtn) return true;
-      if (soundBtn && soundBtn.contains && soundBtn.contains(t)) return true;
-      if (skipBtn && skipBtn.contains && skipBtn.contains(t)) return true;
-      return false;
-    };
-    var onOverlayAct = function (e) {
-      if (done) return;
-      /* #10181 — cancel the touch gesture's synthetic click: once .is-leaving sets
-         pointer-events:none, that click would otherwise land on Home underneath
-         (e.g. opening Data Center) straight after the user skipped the intro. */
-      if (e && e.type === "touchend" && e.preventDefault) e.preventDefault();
-      if (isControlTarget(e && e.target)) return;
-      if (!soundOn && !userMuted && (audio || waAvailable())) {
-        var nowT = introNow();
-        if (!firstTapClaimed) { firstTapClaimed = true; firstTapAt = nowT; }
-        if (nowT - firstTapAt <= SAME_TAP_MS) {
-          /* same clean synchronous call as onSoundAct() (🔊 소리 button) */
-          if (!soundOn) unlockSound();
-          return;   /* keep the splash open — let the user hear the intro sound */
-        }
-        /* a later tap after the first-tap window → skip as before */
-      }
-      var now = introNow();
-      if (now - lastOverlayAct < 400) return;
-      lastOverlayAct = now;
-      close(true);
-    };
-    var onSkipAct = function (e) {
-      if (e && e.stopPropagation) e.stopPropagation();
-      close(true);
-    };
-    var onKey = function (e) {
-      var k = e && (e.key || e.keyCode);
-      if (k === "Escape" || k === "Esc" || k === 27 || k === "Enter" || k === 13 || k === " " || k === "Spacebar" || k === 32) close(true);
-    };
-    /* #12302 — NO pointerdown/touchstart pre-unlock: only the gesture-ending
-       touchend / click (the same events the 🔊 button uses) unlock the sound. */
-    overlay.addEventListener("click", onOverlayAct);
-    overlay.addEventListener("touchend", onOverlayAct);
-    if (soundBtn && soundBtn.addEventListener) {
-      soundBtn.addEventListener("click", onSoundAct);
-      soundBtn.addEventListener("touchend", onSoundAct);
+      });
+      items.slice(0, 8).forEach(function (it) {
+        chips += aiChipOpenHtml("open-detail", it.id, machine, "🔎 " + it.mold, it.mold);
+      });
     }
-    if (skipBtn && skipBtn.addEventListener) {
-      skipBtn.addEventListener("click", onSkipAct);
-      skipBtn.addEventListener("touchend", onSkipAct);
+    return { html: '<div class="ai-card">' + head + '<ul class="ai-list">' + lines + '</ul>' + (chips ? '<div class="ai-chips">' + chips + '</div>' : '') + '</div>', chips: [] };
+  }
+  function aiSpecialAnswer(q, cls, lang) {
+    var P = aiPhrases(lang);
+    var s = " " + String(q || "").toLowerCase() + " ";
+    var machine = cls.machine;
+    /* total item count */
+    if (/전체\s*아이템|아이템\s*수|총\s*아이템|몇\s*개\s*아이템|total item|item count|how many item|কতটি আইটেম|মোট আইটেম|total item|jumlah item|jumlah total/.test(s) || /아이템.*몇/.test(s)) {
+      return { html: '<div class="ai-card"><ul class="ai-list"><li class="ai-li"><span class="ai-k">' + esc(P.total) + '</span><span class="ai-v">' + ITEMS.length + '</span></li></ul></div>' };
     }
-    if (window.addEventListener) window.addEventListener("keydown", onKey, true);
-    if (art && art.addEventListener) {
-      art.addEventListener("load", startHold);
-      art.addEventListener("error", function () { close(true); });
+    /* mold photo count */
+    if (/금형\s*사진|금형사진|mold photo|mold image|মোল্ড ফটো|মোল্ড ছবি|foto mold|foto cetakan/.test(s)) {
+      var withPhoto = ITEMS.filter(function (it) { return !!(driveMoldPhotoFor(it) || (getStandard(it.id).moldPhotoData)); }).length;
+      return { html: '<div class="ai-card"><ul class="ai-list"><li class="ai-li"><span class="ai-k">' + esc(P.photos) + '</span><span class="ai-v">' + withPhoto + ' / ' + ITEMS.length + '</span></li></ul></div>' };
     }
-    /* A cached / already-decoded image can finish before the listeners attach. */
-    if (art && art.complete === true && art.naturalWidth > 0) startHold();
-    safety = setTimeout(function () { close(false); }, INTRO_SAFETY_MS);
-    /* #10133 — try to start the sound right away (allowed on PC / Android / some
-       WebViews; iOS WKWebView rejects it without a gesture → the 🔊 pill appears). */
-    if (audio) { blocked = true; tryPlay(); }
-    introSoundRef = function () {
-      return {
-        soundOn: soundOn, blocked: blocked, userMuted: userMuted, backend: activeBackend,
-        audioPaused: audio ? !!audio.paused : null,
-        audioTime: audio ? Math.round(audio.currentTime * 100) / 100 : null,
-        audioReadyState: audio ? audio.readyState : null,
-        waReady: !!(waCtx && waBuf), waState: waCtx ? waCtx.state : null, waPlaying: !!waSrc,
-        firstTapClaimed: firstTapClaimed, unlockTries: unlockTries,
-        audioSession: (typeof navigator !== "undefined" && navigator && navigator.audioSession) ? navigator.audioSession.type : null
-      };
+    /* last updated */
+    if (/마지막\s*수정|최근\s*수정|업데이트|updated|last edit|last update|সর্বশেষ|শেষ আপডেট/.test(s)) {
+      var last = "";
+      ITEMS.forEach(function (it) { if (it.updatedAt && String(it.updatedAt) > last) last = String(it.updatedAt); });
+      var txt = last ? formatDate(last) : P.none;
+      return { html: '<div class="ai-card"><ul class="ai-list"><li class="ai-li"><span class="ai-k">' + esc(aiPackLabel(lang, "detail.lastEdit")) + '</span><span class="ai-v">' + esc(txt) + '</span></li></ul></div>' };
+    }
+    /* 71–90호기 equipment list */
+    if (/호기\s*목록|설비\s*목록|machine list|호기별/.test(s)) {
+      var rows = MACHINES.map(function (m) { return '<li class="ai-li"><span class="ai-k">' + m + '호기</span><span class="ai-v">' + esc(machineEquipDisplay(m)) + '</span></li>'; }).join("");
+      return { html: '<div class="ai-card"><div class="ai-card-head"><b class="ai-code">71–90호기</b></div><ul class="ai-list">' + rows + '</ul></div>' };
+    }
+    /* Aa0 / mold count for a code */
+    if (cls.codeHit && /(몇\s*(개|가지|호|번)?\s*(몰드|금형|호기)|몰드\s*(몇|수|개수)|금형\s*(몇|수|개수)|mold\s*(count|number)|how many\s*(mold|mould)|মোল্ড\s*(কয়টা|কতটি|কত)|কয়টা\s*মোল্ড|কতটি\s*মোল্ড)/i.test(s)) {
+      var fam = findFamilyChoices(cls.codeHit.raw, machine || 0);
+      var ch = (fam && fam.choices) || [];
+      if (ch.length) {
+        var chips = ch.slice(0, 10).map(function (c) { return aiChipOpenHtml("open-detail", c.id, machine, "🔎 " + aiMoldText(c), c.moldNumber); }).join("");
+        return { html: '<div class="ai-card"><div class="ai-card-head"><b class="ai-code">' + esc(clean(cls.codeHit.raw)) + '</b> <span class="ai-mach">' + ch.length + ' × ' + esc(P.molds) + '</span></div><div class="ai-chips">' + chips + '</div></div>' };
+      }
+    }
+    /* equipment / material without a code is not answerable */
+    return null;
+  }
+  function aiFindEdit(q) {
+    var fields = aiMatchFields(q);
+    if (fields.length !== 1) return null;
+    var f = fields[0];
+    var machine = aiFindMachine(q);
+    var codeHit = aiFindCode(q);
+    if (!codeHit) return null;
+    /* strip the code token + machine token, look for the new value */
+    var rest = String(q).replace(/[()\[\],;:!?"']/g, " ");
+    if (codeHit.raw) rest = rest.split(codeHit.raw).join(" ");
+    rest = rest.replace(/\d{1,2}\s*호\s*기/g, " ").replace(/(?:호기|hogi|machine|mashin|মেশিন)\s*[:#]?\s*\d{1,2}/gi, " ");
+    var al = f.al.slice().sort(function (a, b) { return b.length - a.length; });
+    for (var i = 0; i < al.length; i++) {
+      var idx = rest.toLowerCase().indexOf(al[i].toLowerCase());
+      if (idx >= 0) { rest = rest.slice(0, idx) + " " + rest.slice(idx + al[i].length); break; }
+    }
+    if (/온도|temperature|তাপমাত্রা/i.test(rest)) rest = rest.replace(/온도|temperature|তাপমাত্রা/gi, " ");
+    if (/압력|pressure|চাপ/i.test(rest)) rest = rest.replace(/압력|pressure|চাপ/gi, " ");
+    /* a mold number written as "1호" / "2번" is the target mold, not the value */
+    var moldTok = /(?:^|\s)(\d{1,2})\s*(?:호|번)(?!\s*기)/.exec(String(q).replace(/\d{1,2}\s*호\s*기/g, " "));
+    var moldNum = moldTok ? Number(moldTok[1]) : 0;
+    rest = rest.replace(/(?:^|\s)\d{1,2}\s*(?:호|번)(?!\s*기)/g, " ");
+    var vm = /(-?\d+(?:\.\d+)?)/.exec(rest);
+    if (!vm) return null;
+    /* a standalone 71–90 number counts as the machine, not a value */
+    var val = vm[1];
+    if (isValidMachineNo(Number(val)) && !machine) return null;
+    if (String(val) === String(machine) && rest.replace(val, "").trim() === "") return null;
+    return { field: f, machine: machine, codeHit: codeHit, value: val, key: f.key, kind: f.kind, mold: moldNum, label: aiPackLabel(curReplyLang || "ko", f.k) };
+  }
+  var curReplyLang = "ko";
+  function aiResolveEditTargets(edit, q) {
+    var cls = aiClassify(q, edit.machine);
+    var choices = cls.choices || [];
+    if (!choices.length) choices = cls.rows.map(function (it) { return Object.assign({}, it, { id: it.id }); });
+    if (!choices.length) return { err: "noitem" };
+    if (choices.length === 1) return { target: choices[0], all: choices };
+    var want = Number(edit.mold) || 0;
+    if (want) {
+      for (var i = 0; i < choices.length; i++) {
+        if (aiMoldNumOf(choices[i]) === want) return { target: choices[i], all: choices };
+      }
+    }
+    return { err: "ambiguous", all: choices };
+  }
+  function aiHandle(text) {
+    var lang = aiReplyLang(text);
+    curReplyLang = lang;
+    var P = aiPhrases(lang);
+    var q = String(text || "").trim();
+    var machine = aiFindMachine(q);
+    var cls = aiClassify(q, machine);
+    var edit = aiFindEdit(q);
+    if (edit) {
+      var res = aiResolveEditTargets(edit, q);
+      if (res.err === "ambiguous") return { html: '<div class="ai-note">⚠️ ' + esc(P.needMold) + '</div>' };
+      if (res.err === "noitem") return { html: '<div class="ai-note">' + esc(P.askItem) + '</div>' };
+      var tgt = res.target;
+      var m = edit.machine || tgt.machine || 71;
+      var before = aiValueOf(tgt.id, edit.field, m) || P.none;
+      var label = aiPackLabel(lang, edit.field.k);
+      if (!inDataCenterEditContext()) {
+        return { html: '<div class="ai-note ai-refuse">🔒 ' + esc(biText("ai.needDc")) + '</div>' + aiBuildValueCard(Object.assign({}, cls, { choices: [tgt], rows: [] }), [edit.field], m, lang).html };
+      }
+      var tok = "e" + (++AI_UI.seq) + "_" + Date.now();
+      AI_UI.pending = { token: tok, id: tgt.id, code: tgt.code, machine: m, key: edit.key, kind: edit.kind, value: String(edit.value), label: label, before: before };
+      return { html: '<div class="ai-edit-card" data-ai-edit-card="' + attr(tok) + '">' +
+        '<div class="ai-card-head"><b>✏️ ' + esc(P.editPreview) + '</b> <span class="ai-code">' + esc(tgt.code) + '</span> <span class="ai-mach">' + esc(m + "호기") + '</span></div>' +
+        '<div class="ai-edit-line"><span class="ai-k">' + esc(label) + '</span> <span class="ai-before">' + esc(before) + '</span> <span class="ai-arrow" aria-hidden="true">→</span> <span class="ai-after">' + esc(edit.value) + '</span></div>' +
+        '<div class="ai-chips"><button type="button" class="ai-chip ai-chip-ok" data-action="ai-edit-confirm" data-ai-edit="' + attr(tok) + '">' + esc(biText("ai.confirmBtn")) + '</button>' +
+        '<button type="button" class="ai-chip ai-chip-cancel" data-action="ai-edit-cancel">' + esc(biText("ai.cancelBtn")) + '</button></div></div>' };
+    }
+    var fields = aiMatchFields(q);
+    if (cls.codeHit && fields.length) {
+      var card = aiBuildValueCard(cls, fields, machine, lang);
+      if (card) {
+        var extra = "";
+        if (!machine && fields.length && cls.rows.length > 1) extra = '<div class="ai-note ai-tip">💡 ' + esc(P.askMachine) + '</div>';
+        return { html: (extra ? "" : "") + card.html };
+      }
+    }
+    var sp = aiSpecialAnswer(q, cls, lang);
+    if (sp) return sp;
+    if (cls.codeHit) {
+      var f2 = AI_FIELDS.filter(function (f) { return f.kind === "p1" && ["cureTime", "chargeTime", "injectionTime", "moldOpenTime", "heatUpper", "heatLower"].indexOf(f.id) >= 0; }).slice(0, 5);
+      var card2 = aiBuildValueCard(cls, f2, machine, lang);
+      if (card2) return { html: card2.html + '<div class="ai-note ai-tip">💡 ' + esc(P.parseFail) + '</div>' };
+    }
+    return { html: '<div class="ai-note">' + esc(P.parseFail) + '</div>', unanswered: q };
+  }
+  function aiApplyEdit(pend, lang) {
+    var P = aiPhrases(lang);
+    if (!authIsOwner() || !inDataCenterEditContext()) return { ok: false, html: '<div class="ai-note ai-refuse">🔒 ' + esc(biText("ai.needDc")) + '</div>' };
+    if (state.view === "editItem") return { ok: false, html: '<div class="ai-note">⚠️ ' + esc(biText("ed.back")) + '</div>' };
+    var item = ITEM_BY_ID.get(Number(pend.id));
+    if (!item) return { ok: false, html: '<div class="ai-note">' + esc(P.askItem) + '</div>' };
+    var prevEdit = state.editItem, prevView = state.view;
+    var ed = { id: item.id, returnTo: "dataCenter", returnMachine: 0, returnMold: null, tab: "p1", draft: buildEditorDraft(item.id), savedMsg: false };
+    state.editItem = ed;
+    var d = ed.draft;
+    var m = Number(pend.machine) || d.machine || 71;
+    if (!isValidMachineNo(m)) m = 71;
+    var checkPending = d.check ? d.check.pending : {};
+    var ymPending = d.check && d.check.ym ? d.check.ym : null;
+    var model = effectiveCheckModel(item.id, m);
+    d.machine = m;
+    d.stdInit = buildEditorStdInit(item.id, m);
+    d.check = model ? checkDraftFromModel(model) : null;
+    if (d.check) { d.check.pending = checkPending; if (ymPending) d.check.ym = ymPending; }
+    if (pend.kind === "p1") {
+      d.stdPending[pend.key] = String(pend.value);
+    } else if (pend.kind === "cond") {
+      d.cond.machine = m;
+      if (!d.cond.byMachine[String(m)]) d.cond.byMachine[String(m)] = emptyConditionFields();
+      d.cond.byMachine[String(m)][pend.key] = String(pend.value);
+      d.cond.dirty[String(m)] = true;
+    }
+    var ok = false;
+    try { ok = saveItemEditorDraft(); } catch (e) { ok = false; }
+    state.editItem = prevEdit;
+    state.view = prevView;
+    if (!ok) return { ok: false, html: '<div class="ai-note">⚠️ ' + esc(ed.formError || P.parseFail) + '</div>' };
+    try { recordAccessLog("chat_edit", { code: item.code, name: pend.label + " → " + pend.value, which: String(m) }); } catch (e2) {}
+    try { if (state.view === "dataCenter") render(); } catch (e3) {}
+    return { ok: true, html: '<div class="ai-note ai-ok-note">✓ ' + esc(biText("ai.applied")) + ' — <b>' + esc(item.code) + '</b> · ' + esc(m + "호기") + ' · ' + esc(pend.label) + ' → ' + esc(pend.value) + '</div>' };
+  }
+  function aiEditConfirm(token) {
+    var pend = AI_UI.pending;
+    if (!pend || pend.token !== token) return;
+    AI_UI.pending = null;
+    var lang = AI_UI.lastLang || "en";
+    var out = aiApplyEdit(pend, lang);
+    AI_UI.msgs.push({ who: "bot", html: out.html, chips: [] });
+    aiRenderMsgs();
+  }
+  function aiEditCancel() {
+    AI_UI.pending = null;
+    AI_UI.msgs.push({ who: "bot", html: '<div class="ai-note">' + esc(biText("ai.cancelled")) + '</div>', chips: [] });
+    aiRenderMsgs();
+  }
+  /* ── SHIN-AI drawer DOM ────────────────────────────────────────── */
+  function aiMsgHtml(m) {
+    if (m.who === "user") return '<div class="ai-msg ai-msg-user"><div class="ai-bubble">' + esc(m.text) + '</div></div>';
+    return '<div class="ai-msg ai-msg-bot"><div class="ai-avatar" aria-hidden="true"><img src="' + attr(AI_MASCOT_SRC) + '" alt=""></div><div class="ai-bubble">' + (m.html || "") + (m.chips && m.chips.length ? '<div class="ai-chips">' + m.chips.join("") + '</div>' : '') + '</div></div>';
+  }
+  function aiGreeting() {
+    return { who: "bot", html: '<p class="ai-greet-text">' + esc(biText("ai.greet")) + '</p>', chips: [] };
+  }
+  function aiRenderMsgs() {
+    var box = $("#ai-msgs");
+    if (!box) return;
+    box.innerHTML = AI_UI.msgs.map(aiMsgHtml).join("");
+    try { box.scrollTop = box.scrollHeight; } catch (e) {}
+  }
+  function aiSetBusyClass() {
+    var r = $("#ai-root");
+    if (!r) return;
+    if (r.classList) r.classList.toggle("is-thinking", !!AI_UI.busy);
+  }
+  function initAiChat() {
+    if (AI_UI.inited) return;
+    var host = document.body;
+    if (!host || !host.appendChild) return;
+    var root = $("#ai-root");
+    if (!root) { root = document.createElement("div"); root.id = "ai-root"; root.className = "ai-root no-print"; host.appendChild(root); }
+    if (!AI_UI.msgs.length) AI_UI.msgs = [aiGreeting()];
+    root.innerHTML =
+      '<button type="button" id="ai-fab" class="ai-fab no-print" data-action="ai-toggle" aria-label="' + attr(biText("ai.open")) + '" title="' + attr(biText("ai.open")) + '">' +
+        '<span class="ai-fab-badge"><span class="ai-fab-ring" aria-hidden="true"></span><img class="ai-fab-img" src="' + attr(AI_MASCOT_SRC) + '" alt="" draggable="false"></span>' +
+        '<span class="ai-fab-label">SHIN-AI</span>' +
+      '</button>' +
+      '<section id="ai-panel" class="ai-panel no-print" role="dialog" aria-label="SHIN-AI">' +
+        '<header class="ai-head">' +
+          '<span class="ai-head-avatar"><span class="ai-head-ring" aria-hidden="true"></span><img src="' + attr(AI_MASCOT_SRC) + '" alt="" draggable="false"></span>' +
+          '<div class="ai-head-main"><h3 class="ai-title">SHIN-AI</h3><p class="ai-sub">SHINSUNG AI</p></div>' +
+          '<button type="button" class="ai-icon-btn" data-action="ai-clear" aria-label="' + attr(biText("ai.clear")) + '" title="' + attr(biText("ai.clear")) + '">🧹</button>' +
+          '<button type="button" class="ai-icon-btn ai-close-btn" data-action="ai-close" aria-label="' + attr(biText("ai.close")) + '" title="' + attr(biText("ai.close")) + '">✕</button>' +
+        '</header>' +
+        '<div id="ai-msgs" class="ai-msgs" aria-live="polite"></div>' +
+        '<form id="ai-form" class="ai-form" autocomplete="off">' +
+          '<input id="ai-input" class="ai-input" type="text" maxlength="240" enterkeyhint="send" placeholder="' + attr(biText("ai.placeholder")) + '" aria-label="' + attr(biText("ai.placeholder")) + '">' +
+          '<button type="submit" class="ai-send" id="ai-send" aria-label="' + attr(biText("ai.send")) + '" title="' + attr(biText("ai.send")) + '">➤</button>' +
+        '</form>' +
+      '</section>';
+    AI_UI.inited = true;
+    var f = $("#ai-form");
+    if (f && f.addEventListener) f.addEventListener("submit", function (e) { if (e && e.preventDefault) e.preventDefault(); aiChatSend(); });
+    aiRenderMsgs();
+    aiSetBusyClass();
+  }
+  function aiRefreshLabels() {
+    if (!AI_UI.inited) return;
+    var root = $("#ai-root");
+    if (!root) return;
+    var fab = $("#ai-fab"); if (fab) { fab.setAttribute("aria-label", biText("ai.open")); fab.setAttribute("title", biText("ai.open")); }
+    var inp = $("#ai-input"); if (inp) { inp.setAttribute("placeholder", biText("ai.placeholder")); inp.setAttribute("aria-label", biText("ai.placeholder")); }
+    var closeBtn = root.querySelector(".ai-close-btn"); if (closeBtn) closeBtn.setAttribute("aria-label", biText("ai.close"));
+    var clearBtn = root.querySelector('[data-action="ai-clear"]'); if (clearBtn) clearBtn.setAttribute("aria-label", biText("ai.clear"));
+    var sendBtn = $("#ai-send"); if (sendBtn) sendBtn.setAttribute("aria-label", biText("ai.send"));
+  }
+  function toggleAiChat(force) {
+    if (!AI_UI.inited) initAiChat();
+    AI_UI.open = (force === undefined) ? !AI_UI.open : !!force;
+    var root = $("#ai-root");
+    if (root && root.classList) root.classList.toggle("is-open", AI_UI.open);
+    var panel = $("#ai-panel");
+    if (panel && panel.classList) panel.classList.toggle("is-open", AI_UI.open);
+    if (panel && panel.setAttribute) panel.setAttribute("aria-hidden", AI_UI.open ? "false" : "true");
+    if (AI_UI.open) {
+      aiRefreshLabels();
+      aiRenderMsgs();
+      try { var inp = $("#ai-input"); if (inp && window.matchMedia && window.matchMedia("(pointer: fine)").matches) inp.focus(); } catch (e) {}
+    }
+  }
+  function aiChatClear() {
+    AI_UI.msgs = [aiGreeting()];
+    AI_UI.pending = null;
+    aiRenderMsgs();
+  }
+  function aiChatSend(text) {
+    var inp = $("#ai-input");
+    var q = String(text == null ? (inp ? inp.value : "") : text).trim();
+    if (!q) return;
+    if (inp && text == null) inp.value = "";
+    AI_UI.msgs.push({ who: "user", text: q });
+    aiRenderMsgs();
+    AI_UI.busy = true; aiSetBusyClass();
+    AI_UI.lastLang = aiReplyLang(q);
+    var out;
+    try { out = aiHandle(q); } catch (e) { out = { html: '<div class="ai-note">' + esc(aiPhrases(AI_UI.lastLang).parseFail) + '</div>' }; }
+    AI_UI.busy = false; aiSetBusyClass();
+    AI_UI.msgs.push({ who: "bot", html: out.html || "", chips: out.chips || [] });
+    aiRenderMsgs();
+    if (out.unanswered) {
+      var gk = aiGeminiKeyGet().key;
+      if (gk) aiGeminiAnswer(out.unanswered, AI_UI.lastLang);
+    }
+  }
+  function aiGeminiAnswer(q, lang) {
+    var gk = aiGeminiKeyGet().key;
+    if (!gk) return;
+    AI_UI.busy = true; aiSetBusyClass();
+    var code = aiFindCode(q);
+    var machine = aiFindMachine(q);
+    var ctx = "You are SHIN-AI, the built-in assistant of the SHINSUNG molding-factory item search app (신성산업, 353 items, machines 71–90호기: " +
+      MACHINES.map(function (m) { return m + "=" + machineEquipDisplay(m); }).join(", ") + "). " +
+      "Answer briefly and clearly in the same language as the user's message. " +
+      "App edits are only possible inside Data Center (Master PIN); outside it, tell the user edits need Data Center (Master PIN).";
+    if (code && code.rows.length) {
+      var it = code.rows[0];
+      ctx += " Item " + it.code + " (" + clean(it.name) + ", rubber " + clean(it.rubber) + ", C/V " + clean(it.cv) + ", car " + clean(it.car) + ")" + (machine ? " at " + machine + "호기" : "") + ": " +
+        AI_FIELDS.slice(0, 12).map(function (f) { return aiPackLabel("ko", f.k) + "=" + (aiValueOf(it.id, f, machine) || "-"); }).join("; ");
+    }
+    var fail = function () {
+      AI_UI.busy = false; aiSetBusyClass();
+      if (AI_UI.geminiFailedFor !== q) { AI_UI.geminiFailedFor = q; }
     };
-    return overlay;
+    try {
+      var url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + encodeURIComponent(gk);
+      var body = { contents: [{ role: "user", parts: [{ text: ctx + "\n\nUser: " + q }] }], generationConfig: { temperature: 0.4, maxOutputTokens: 512 } };
+      var settled = false;
+      var to = setTimeout(function () { if (!settled) { settled = true; fail(); } }, 14000);
+      fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (settled) return; settled = true; clearTimeout(to);
+          var t = j && j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts && j.candidates[0].content.parts[0] && j.candidates[0].content.parts[0].text;
+          AI_UI.busy = false; aiSetBusyClass();
+          if (typeof t === "string" && t.trim()) {
+            AI_UI.msgs.push({ who: "bot", html: '<div class="ai-gemini">✨ ' + esc(t.trim()).replace(/\n/g, "<br>") + '</div>', chips: [] });
+            aiRenderMsgs();
+          }
+        }, function () { if (settled) return; settled = true; clearTimeout(to); fail(); });
+    } catch (e) { fail(); }
+  }
+  function aiChipClick(el) {
+    if (!el) return;
+    var act = el.getAttribute("data-ai-act");
+    if (act === "ask") { aiChatSend(el.getAttribute("data-ai-ask") || ""); return; }
+    var itemId = Number(el.getAttribute("data-ai-item"));
+    if (!itemId && itemId !== 0) return;
+    var machine = Number(el.getAttribute("data-ai-machine")) || 0;
+    var moldRaw = el.getAttribute("data-ai-mold");
+    var mold = null;
+    if (moldRaw != null && moldRaw !== "") { var mm = /(\d+)/.exec(moldRaw); mold = mm ? Number(mm[1]) : null; }
+    toggleAiChat(false);
+    if (act === "open-p1") openStandard(itemId, machine);
+    else if (act === "open-p2") openCheckSheet(itemId);
+    else openDetail(itemId, machine, "", mold, false);
   }
 
   reloadData();
@@ -8990,7 +9521,9 @@
   /* #11052 — Firebase realtime sync starts after the first offline render. */
   try { initCloudSync(); } catch (eSync) {}
   try { initAppOpenLog(); } catch (eLog) {}
-  /* #9884 — Home is already rendered underneath; the splash overlays it. */
+  /* sw v18 (#13181) — Home is rendered underneath; the 30s video + login gate overlays it.
+     SHIN-AI chat box (floating mascot button) initialises before the gate. */
+  try { initAiChat(); } catch (eAi) {}
   try { initIntroSplash(); } catch (e) {}
 
   /* Keep the fitted A4 sheet inside the viewport after rotation/resize. */
@@ -9130,6 +9663,24 @@
     L: L,
     openLangSheet: openLangSheet,
     initIntroSplash: initIntroSplash,
+    openLoginGate: openLoginGate,
+    closeLoginGate: closeLoginGate,
+    handleGateSubmit: handleGateSubmit,
+    appLogout: appLogout,
+    gateState: function () { return { open: !!GATE.el, cardShown: GATE.cardShown, mode: GATE.mode, muted: GATE.muted, videoStarted: GATE.videoStarted, leaving: GATE.leaving }; },
+    inDataCenterEditContext: inDataCenterEditContext,
+    aiState: function () { return { open: AI_UI.open, busy: AI_UI.busy, msgs: AI_UI.msgs, pending: AI_UI.pending }; },
+    aiHandle: aiHandle,
+    aiDetectLang: aiDetectLang,
+    aiReplyLang: aiReplyLang,
+    aiChatSend: aiChatSend,
+    aiEditConfirm: aiEditConfirm,
+    aiEditCancel: aiEditCancel,
+    aiGeminiKeyGet: aiGeminiKeyGet,
+    aiGeminiKeySet: aiGeminiKeySet,
+    toggleAiChat: toggleAiChat,
+    handleAppLoginChange: handleAppLoginChange,
+    handleGeminiKeySave: handleGeminiKeySave,
     syncStatus: function () {
       var a = window.__AAITTEM_SYNC__;
       var s = (a && typeof a.getStatus === "function") ? a.getStatus() : null;
@@ -9140,13 +9691,17 @@
     syncNow: function (cb) { var a = window.__AAITTEM_SYNC__; if (a && a.manualSync) a.manualSync(cb); else if (cb) cb(false); },
     syncCloud: function () { return window.__AAITTEM_SYNC__ || null; },
     authState: function () {
+      var c = AUTH.config ? authNormalize(AUTH.config) : null;
       return { unlocked: authIsUnlocked(), role: AUTH.sessionRole, hasConfig: !!AUTH.config, checking: AUTH.checking, resolved: AUTH.resolved,
-        config: AUTH.config ? { salt: AUTH.config.salt, masterHash: AUTH.config.masterHash, editHash: AUTH.config.editHash, updatedAt: AUTH.config.updatedAt } : null };
+        appLoggedIn: !!AUTH.appLoggedIn, loginUser: AUTH.loginUser || "",
+        hasAppLogin: !!(c && authAppLoginValid(c.appLogin)), hasMaster: !!(c && c.masterHash),
+        config: c ? { salt: c.salt, masterHash: c.masterHash || "", editHash: c.editHash || "", appLogin: c.appLogin ? { salt: c.appLogin.salt, idHash: c.appLogin.idHash, passHash: c.appLogin.passHash } : null, updatedAt: c.updatedAt } : null };
     },
     authTestUnlock: function (role) {
-      AUTH.sessionRole = role === "editor" ? "editor" : "owner";
+      AUTH.sessionRole = "owner";
+      AUTH.appLoggedIn = true;
       AUTH.checking = false; AUTH.resolved = true;
-      if (!AUTH.config) AUTH.config = { salt: "testsalt00000000", masterHash: "0000000000000000000000000000000000000000000000000000000000000000", editHash: "1111111111111111111111111111111111111111111111111111111111111111", updatedAt: 1 };
+      if (!AUTH.config) AUTH.config = { salt: "testsalt00000000", masterHash: "0000000000000000000000000000000000000000000000000000000000000000", updatedAt: 1 };
     },
     authTestLock: function () { AUTH.sessionRole = null; },
     authReadLocal: authReadLocal,
@@ -9158,8 +9713,10 @@
     renderAuthSetup: renderAuthSetup,
     introSplashAllowed: introSplashAllowed,
     introAudioSrc: introAudioSrc,
-    introAudio: function () { return introAudioRef; },
-    introSound: function () { return introSoundRef ? introSoundRef() : null; },
+    introAudio: function () { return GATE.video; },
+    introPosterSrc: gatePosterSrc,
+    introVideoSrc: gateVideoSrc,
+    introSound: function () { return introSoundRef ? introSoundRef() : { muted: GATE.muted, videoStarted: GATE.videoStarted }; },
     langs: function () { return LANG_ORDER.slice(); },
     langMeta: function () { return LANG_META; }
   };
