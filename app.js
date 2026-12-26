@@ -2140,6 +2140,144 @@
     };
   }
 
+  /* ═══════════════════════════════════════════════════════════════
+     sw v14 (#12693, IMG_8207) — 기존 | 변경 | 변경 rolling history
+     Each machine's 3 Excel columns (기존 | 변경 | 변경) now show the saved
+     values and the date (YYYY-MM-DD) each value was saved:
+       · save 1 (변경1 empty)             → 변경1 ← v1 (d1)
+       · save 2 (변경1 full, 변경2 empty)  → 변경2 ← v2 (d2)
+       · save 3+ (both full) → slide: 기준 ← old 변경1 (d1),
+         변경1 ← old 변경2 (d2), 변경2 ← new (d3)
+     History lives inside the already-synced cond_patch:<itemId>.<machine>
+     (.__hist[key] = { base:{v,d}, c1:{v,d}, c2:{v,d} }), so Firebase sync and
+     JSON backup carry values + dates to every device. The flat keys stay the
+     latest effective values (older backups/readers keep working). seed.js is
+     never modified, and no value is ever invented (#9294).
+     ═══════════════════════════════════════════════════════════════ */
+  function localYmd(d) {
+    d = d || new Date();
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+  }
+  function condSlotFilled(s) {
+    return !!(s && (String(s.v == null ? "" : s.v) !== "" || String(s.d == null ? "" : s.d) !== ""));
+  }
+  function condHistSlot(v, d) { return { v: String(v == null ? "" : v), d: String(d == null ? "" : d) }; }
+  function condHistClean(h) {
+    var src = (h && typeof h === "object") ? h : {};
+    return {
+      base: condHistSlot(src.base && src.base.v, src.base && src.base.d),
+      c1: condHistSlot(src.c1 && src.c1.v, src.c1 && src.c1.d),
+      c2: condHistSlot(src.c2 && src.c2.v, src.c2 && src.c2.d)
+    };
+  }
+  /* One new saved value → slide the 3-slot window (기존 | 변경1 | 변경2). */
+  function condHistPush(h, newV, dateStr) {
+    h = condHistClean(h);
+    var v = String(newV == null ? "" : newV);
+    if (!condSlotFilled(h.c1)) h.c1 = condHistSlot(v, dateStr);
+    else if (!condSlotFilled(h.c2)) h.c2 = condHistSlot(v, dateStr);
+    else { h.base = condHistSlot(h.c1.v, h.c1.d); h.c1 = condHistSlot(h.c2.v, h.c2.d); h.c2 = condHistSlot(v, dateStr); }
+    return h;
+  }
+  /* Row → condition key (same label rules as extractConditionFromGrid). */
+  function condGridRowKeys(grid, headerIdx) {
+    var labelToKey = new Map();
+    CONDITION_FIELDS.forEach(function (f) { if (f.label !== "성형중가스") labelToKey.set(f.label, f.key); });
+    labelToKey.set("사이드상승위치", "sideRise");
+    labelToKey.set("사이드하강위치", "sideDown");
+    var keys = [];
+    var gasMoldSeen = 0;
+    for (var r = headerIdx + 1; r < grid.length; r++) {
+      var row = grid[r] || [];
+      var labels = [row[1] || "", row[0] || ""].map(function (s) { return String(s).replace(/\s+/g, ""); });
+      var label = labels.filter(function (l) { return l === "성형중가스" || labelToKey.has(l); })[0];
+      if (!label) { keys[r] = null; continue; }
+      if (label === "성형중가스") { gasMoldSeen++; keys[r] = gasMoldSeen === 1 ? "gasMoldFunc" : "gasMoldTime"; }
+      else keys[r] = labelToKey.get(label);
+    }
+    return keys;
+  }
+  /* Self + counterpart sources with their saved cond_patch (same order as mergedCondition). */
+  function condSources(id) {
+    var item = ITEM_BY_ID.get(Number(id));
+    if (!item) return null;
+    var out = [{ grid: item.grid, saved: lsGetJSON("cond_patch:" + item.id) || {}, machines: item.machines || {} }];
+    if (gridLayout(item.grid)) {
+      getCounterpartsCached(item).forEach(function (lite) {
+        var cp = ITEM_BY_ID.get(lite.id);
+        if (!cp || !gridLayout(cp.grid)) return;
+        out.push({ grid: cp.grid, saved: lsGetJSON("cond_patch:" + cp.id) || {}, machines: cp.machines || {} });
+      });
+    }
+    return out;
+  }
+  /* Seed 기준 per machine/key (extractConditionFromGrid over self + counterparts,
+     with the same rubberInj machines-map fallback as mergedCondition). */
+  function condSeedBaseMap(sources) {
+    var extracts = sources.map(function (s) { return extractConditionFromGrid(s.grid).byMachine; });
+    var mergedMachines = {};
+    sources.slice().reverse().forEach(function (s) { Object.assign(mergedMachines, s.machines || {}); });
+    var out = {};
+    MACHINES.forEach(function (m) {
+      var mk = String(m), row = {};
+      CONDITION_KEYS.forEach(function (key) {
+        for (var i = 0; i < extracts.length; i++) {
+          var ex = extracts[i][mk];
+          if (ex && ex[key] !== undefined) { row[key] = String(ex[key]); break; }
+        }
+        if (row[key] === undefined && key === "rubberInj" && mergedMachines[mk] !== undefined) row[key] = String(mergedMachines[mk]);
+        if (row[key] === undefined) row[key] = "";
+      });
+      out[mk] = row;
+    });
+    return out;
+  }
+  /* Merged history map for the Detail table + editor:
+     { "<machine>": { "<key>": { base:{v,d}, c1:{v,d}, c2:{v,d} } } }
+     Legacy flat cond_patch saves (before v14) count as 변경1 with no date. */
+  function condHistoryMap(id) {
+    var sources = condSources(id);
+    if (!sources) return {};
+    var bases = condSeedBaseMap(sources);
+    var out = {};
+    MACHINES.forEach(function (m) {
+      var mk = String(m), row = {};
+      CONDITION_KEYS.forEach(function (key) {
+        for (var i = 0; i < sources.length; i++) {
+          var saved = sources[i].saved && sources[i].saved[mk];
+          if (!saved || typeof saved !== "object") continue;
+          if (saved.__hist && saved.__hist[key]) { row[key] = condHistClean(saved.__hist[key]); break; }
+          if (saved[key] !== undefined) {
+            var sv = String(saved[key] == null ? "" : saved[key]).trim();
+            var baseV = (bases[mk] && bases[mk][key]) || "";
+            if (sv !== baseV) row[key] = { base: condHistSlot(baseV, ""), c1: condHistSlot(sv, ""), c2: condHistSlot("", "") };
+            break;
+          }
+        }
+      });
+      if (Object.keys(row).length) out[mk] = row;
+    });
+    return out;
+  }
+  /* Latest save date among the fields of one machine + slot ("base"|"c1"|"c2"). */
+  function condSlotLatestDate(histM, slot) {
+    var best = "";
+    if (!histM) return best;
+    Object.keys(histM).forEach(function (k) {
+      var s = histM[k] && histM[k][slot];
+      if (s && s.d && String(s.d) > best) best = String(s.d);
+    });
+    return best;
+  }
+  /* Date shown beside a field in the 기계 조건 editor — newest dated slot. */
+  function condFieldLatestDate(h) {
+    if (!h) return "";
+    var slots = [h.c2, h.c1, h.base];
+    for (var i = 0; i < slots.length; i++) if (slots[i] && slots[i].d) return String(slots[i].d);
+    return "";
+  }
+
   function getCondition(id) {
     var item = ITEM_BY_ID.get(Number(id));
     if (!item) return { byMachine: {}, savedMachines: [], sheetMachines: [] };
@@ -3380,7 +3518,7 @@
     return { head: bodyRows.slice(0, 2), sections: ordered.filter(function (s) { return s.rows.length; }) };
   }
 
-  function renderGridTable(grid, query, highlightMachine, showAllCols) {
+  function renderGridTable(grid, query, highlightMachine, showAllCols, itemId) {
     grid = grid || [];
     var maxCols = 0;
     grid.forEach(function (row) { if (row && row.length > maxCols) maxCols = row.length; });
@@ -3421,6 +3559,51 @@
         var m = clean(cell).match(/^(\d{2})호기$/);
         if (m && m[1]) { machinesInGrid.push(Number(m[1])); if (firstMachineCol < 0) firstMachineCol = c; }
       });
+    }
+    /* sw v14 (#12693, IMG_8207) — overlay the saved 기존 | 변경1 | 변경2 history
+       (cond_patch → __hist) onto the machine columns and collect each slot's
+       latest save date for the column-header date row. Only this Detail table
+       is overlaid — seed.js, getItemFull() and the standard sheet stay as-is. */
+    var colDates = {};
+    if (headerIdx >= 0 && itemId) {
+      var histMap = condHistoryMap(itemId);
+      if (Object.keys(histMap).length) {
+        var mcols = [];
+        (grid[headerIdx] || []).forEach(function (cell, c) {
+          var mm = clean(cell).match(/^(\d{2})호기$/);
+          if (mm && mm[1]) mcols.push({ machine: Number(mm[1]), col: c });
+        });
+        var overlayCols = mcols.filter(function (mc) { return !!histMap[String(mc.machine)]; });
+        if (overlayCols.length) {
+          grid = grid.map(function (r) { return (r || []).slice(); });
+          var rkeys = condGridRowKeys(grid, headerIdx);
+          overlayCols.forEach(function (mc) {
+            var mh = histMap[String(mc.machine)];
+            var bD = "", c1D = "", c2D = "";
+            for (var hr = headerIdx + 2; hr < grid.length; hr++) {
+              var key = rkeys[hr];
+              if (!key) continue;
+              var h = mh[key];
+              if (!h) continue;
+              var row = grid[hr];
+              if (h.base && h.base.d) { while (row.length <= mc.col) row.push(""); row[mc.col] = h.base.v; }
+              while (row.length <= mc.col + 1) row.push("");
+              row[mc.col + 1] = (h.c1 && h.c1.v != null) ? h.c1.v : "";
+              while (row.length <= mc.col + 2) row.push("");
+              row[mc.col + 2] = (h.c2 && h.c2.v != null) ? h.c2.v : "";
+              if (h.base && h.base.d && String(h.base.d) > bD) bD = String(h.base.d);
+              if (h.c1 && h.c1.d && String(h.c1.d) > c1D) c1D = String(h.c1.d);
+              if (h.c2 && h.c2.d && String(h.c2.d) > c2D) c2D = String(h.c2.d);
+            }
+            if (bD) colDates[mc.col] = bD;
+            if (c1D) colDates[mc.col + 1] = c1D;
+            if (c2D) colDates[mc.col + 2] = c2D;
+          });
+          var grewMax = 0;
+          grid.forEach(function (r) { if (r && r.length > grewMax) grewMax = r.length; });
+          if (grewMax > maxCols) maxCols = grewMax;
+        }
+      }
     }
     var bodyRows = (headerIdx > 0 ? grid.slice(headerIdx) : grid).filter(function (row) { return row.some(function (cell) { return clean(cell); }); });
     var wantedCols = focusCols && !showAllCols ? focusCols : Array.from({ length: maxCols }, function (_, c) { return c; });
@@ -3473,9 +3656,20 @@
       });
       return out + '</tr>';
     };
+    /* sw v14 (#12693) — date badges under each 기존 / 변경 / 변경 column header
+       (latest save date among the rows, YYYY-MM-DD; nothing when no history). */
+    var dateRowHtml = function () {
+      if (!cols.some(function (c) { return !!colDates[c]; })) return "";
+      return '<tr class="g-dates">' + cols.map(function (c, ci) {
+        var dt = colDates[c] || "";
+        var cls = (ci === 0 ? "g-first " : "") + "g-date-cell" + (dt ? " has-date" : "");
+        return '<td class="' + cls + '"' + (dt ? ' aria-label="' + attr(dt) + '"' : '') + '>' +
+          (dt ? '<span class="g-date">' + esc(String(dt).slice(0, 5)) + '<br>' + esc(String(dt).slice(5)) + '</span>' : '') + '</td>';
+      }).join("") + '</tr>';
+    };
     var plan = headerIdx >= 0 ? buildGridSections(bodyRows) : null;
     if (plan) {
-      plan.head.forEach(function (row, r) { html += rowHtml(row, r, "g-head"); });
+      plan.head.forEach(function (row, r) { html += rowHtml(row, r, "g-head"); if (r === 1) html += dateRowHtml(); });
       /* In section mode the group label is its own header row, so the narrow
          group column of the child rows is merged into the item-label cell.
          That label cell is the first cell in its row and stays pinned while
@@ -3515,6 +3709,7 @@
         var hl = r >= 2 && GRID_HIGHLIGHT_LABELS.indexOf(label) >= 0;
         var trClass = r < 2 ? "g-head" : (hl ? "g-hl" : (r % 2 === 0 ? "" : "g-alt"));
         html += rowHtml(row, r, trClass);
+        if (r === 1) html += dateRowHtml();
       });
     }
     html += '</tbody></table></div>';
@@ -3625,7 +3820,7 @@
          note + the 압력·속도 pill for that machine. */
       ((item.isUserAdded && !(item.grid && item.grid.length) && !highlightMachine) ? '' :
         '<details class="fold" id="grid-fold"' + (d.psOpen ? ' open' : '') + '><summary><span>' + bi("detail.fullTable") + '</span><span class="chev" aria-hidden="true">▾</span></summary>' +
-        '<div class="fold-body" id="grid-table-slot">' + renderGridTable(full.grid, d.query, highlightMachine, d.showAllCols) + '</div></details>') +
+        '<div class="fold-body" id="grid-table-slot">' + renderGridTable(full.grid, d.query, highlightMachine, d.showAllCols, d.id) + '</div></details>') +
       '</main>';
 
     app.innerHTML = html;
@@ -3644,7 +3839,7 @@
     var full = getItemFull(d.id);
     if (!full) return;
     var slot = $("#grid-table-slot");
-    if (slot) slot.innerHTML = renderGridTable(full.grid, d.query, d.machine, d.showAllCols);
+    if (slot) slot.innerHTML = renderGridTable(full.grid, d.query, d.machine, d.showAllCols, d.id);
     var auto = $("#injps-auto-slot");
     if (auto) auto.innerHTML = (!d.psOpen && injPsHasSaved(d.id, d.machine)) ? injPsDetailHtml(d.id, d.machine) : "";
     var gAuto = $("#gasps-auto-slot");
@@ -5234,6 +5429,7 @@
       photos: { mold: std.moldPhotoData || "", product: std.productPhotoData || "" },
       photosInit: { mold: std.moldPhotoData || "", product: std.productPhotoData || "" },
       cond: { machine: pickInitialCondMachine(cond), byMachine: byMachine, savedMachines: savedMachines, sheetMachines: sheetMachines, dirty: {},
+              hist: condHistoryMap(item.id),
               injPs: injPsByMachine, injPsInit: JSON.parse(JSON.stringify(injPsByMachine)), injPsDirty: {}, injPsSavedMachines: injPsSavedMachines },
       check: model ? checkDraftFromModel(model) : null,
       dirty: false
@@ -5425,7 +5621,28 @@
     }
     if (Object.keys(condChanged).length) {
       var existingCond = lsGetJSON("cond_patch:" + savedId) || {};
-      Object.assign(existingCond, condChanged);
+      /* sw v14 (#12693): every field whose value actually changed rolls its
+         기존 | 변경1 | 변경2 window (condHistPush) and stamps today's date
+         (YYYY-MM-DD). prevCond is read BEFORE the write, so it is the value
+         the editor showed before this save. */
+      var prevCond = getCondition(savedId);
+      var prevByM = (prevCond && prevCond.byMachine) || {};
+      var today = localYmd(new Date());
+      Object.keys(condChanged).forEach(function (mk) {
+        var next = condChanged[mk];
+        var prev = prevByM[mk] || {};
+        var mach = (existingCond[mk] && typeof existingCond[mk] === "object") ? existingCond[mk] : {};
+        var hist = (mach.__hist && typeof mach.__hist === "object") ? JSON.parse(JSON.stringify(mach.__hist)) : {};
+        CONDITION_KEYS.forEach(function (key) {
+          var nv = String(next[key] == null ? "" : next[key]);
+          var pv = prev[key] === undefined ? "" : String(prev[key]);
+          if (nv === pv) return; /* unchanged field → no new change row */
+          var h = hist[key] ? condHistClean(hist[key]) : { base: condHistSlot(pv, ""), c1: condHistSlot("", ""), c2: condHistSlot("", "") };
+          hist[key] = condHistPush(h, nv, today);
+        });
+        if (Object.keys(hist).length) next.__hist = hist;
+        existingCond[mk] = next;
+      });
       lsSetJSON("cond_patch:" + savedId, existingCond);
     }
 
@@ -5579,10 +5796,25 @@
     var stdInput = function (key, labelKey, wide) {
       return '<label class="std-field' + (wide ? " wide" : "") + '"><span class="sl">' + bi(labelKey) + '</span><input type="text" data-std-key="' + key + '" aria-label="' + attr(biText(labelKey)) + '" autocomplete="off" spellcheck="false" value="' + attr(valOf(key)) + '"></label>';
     };
+    /* sw v14 (#12699, IMG_8204) — the 4 approval fields 작성 · 검토 · 승인 ·
+       배포본 get their own bordered 결재 · 배포 section card instead of sitting
+       loose at the bottom of 기본 정보 · 핵심 정보. Header text comes from
+       se.secSign (all 21 language packs). */
+    var SIGN_KEYS = ["written", "reviewed", "approved", "distribution"];
+    var signCardHtml = function (fields) {
+      return '<section class="p1-sign-card" aria-label="' + attr(biText("se.secSign")) + '">' +
+        '<h4 class="p1-more-h p1-sign-h">' + bi("se.secSign") + '</h4>' +
+        '<div class="std-fields">' + fields.map(function (f) { return stdInput(f.key, f.k, !!f.wide); }).join("") + '</div></section>';
+    };
     var moreSections = STD_SECTIONS.map(function (sec) {
       var fields = sec.fields.filter(function (f) { return !P1_KEY_SET[f.key]; });
       if (!fields.length) return "";
-      return '<h4 class="p1-more-h">' + bi(sec.tk) + '</h4><div class="std-fields">' + fields.map(function (f) { return stdInput(f.key, f.k, !!f.wide); }).join("") + '</div>';
+      var signFields = fields.filter(function (f) { return SIGN_KEYS.indexOf(f.key) >= 0; });
+      var restFields = fields.filter(function (f) { return SIGN_KEYS.indexOf(f.key) < 0; });
+      var out = "";
+      if (restFields.length) out += '<h4 class="p1-more-h">' + bi(sec.tk) + '</h4><div class="std-fields">' + restFields.map(function (f) { return stdInput(f.key, f.k, !!f.wide); }).join("") + '</div>';
+      if (signFields.length) out += signCardHtml(signFields);
+      return out;
     }).join("");
     var inspHtml = [1, 2, 3, 4].map(function (n) {
       return '<div class="photo-edit-card" style="margin-top:8px"><p class="xs bold muted" style="margin:0">NO ' + n + '</p><div class="std-fields">' +
@@ -5647,28 +5879,37 @@
      side-by-side inputs (압력 | 속도, % unit hint); a field with `unitKey`
      gets its unit chip (가스 배출 횟수 · 회). Values come straight from the
      per-machine draft and stay "" until the user types (#9294). */
-  function condFieldsInnerHtml(group, vals, m) {
+  function condFieldsInnerHtml(group, vals, m, histM) {
     var out = [];
     var seenPair = {};
     var vOf = function (key) { var v = vals ? vals[key] : ""; return v == null ? "" : String(v); };
+    /* sw v14 (#12693) — small save-date badge (YYYY-MM-DD) beside every field
+       whose value was changed, using the newest dated slot (변경2 → 변경1 → 기존). */
+    var dateBadge = function (key) {
+      var d = condFieldLatestDate(histM && histM[key]);
+      if (!d) return "";
+      return '<span class="cond-date" title="' + attr(biText("detail.lastEdit") + " " + d) + '">' + esc(d) + '</span>';
+    };
     group.fields.forEach(function (f) {
       if (f.pair) {
         if (seenPair[f.pair]) return;
         seenPair[f.pair] = true;
         var mates = group.fields.filter(function (x) { return x.pair === f.pair; });
+        var pairDate = "";
+        mates.forEach(function (mf) { if (!pairDate) pairDate = condFieldLatestDate(histM && histM[mf.key]); });
         var cells = mates.map(function (mf) {
           return '<label class="cond-pair-cell"><span class="cond-pair-h">' + bi(mf.k) + '</span>' +
             '<span class="cond-inp-box"><input type="text" class="' + (condHasUnit(vOf(mf.key), "cf.pctUnit") ? "has-unit" : "") + '" inputmode="decimal" autocomplete="off" spellcheck="false" data-cond-field="' + mf.key + '" data-cond-unit="cf.pctUnit" aria-label="' + attr(m + '호기 ' + biText(mf.k)) + '" placeholder="—" value="' + attr(vOf(mf.key)) + '"><span class="cond-unit" aria-hidden="true">' + esc(unitLabel("cf.pctUnit")) + '</span></span></label>';
         }).join("");
-        out.push('<div class="cond-field cond-field-pair" data-cond-pair="' + attr(f.pair) + '"><span class="cl">' + bi(f.pairKey) + '</span><div class="cond-pair">' + cells + '</div></div>');
+        out.push('<div class="cond-field cond-field-pair" data-cond-pair="' + attr(f.pair) + '"><span class="cl">' + bi(f.pairKey) + (pairDate ? '<span class="cond-date">' + esc(pairDate) + '</span>' : "") + '</span><div class="cond-pair">' + cells + '</div></div>');
         return;
       }
       if (f.unitKey) {
-        out.push('<label class="cond-field cond-field-unit"><span class="cl">' + bi(f.k) + '</span>' +
+        out.push('<label class="cond-field cond-field-unit"><span class="cl">' + bi(f.k) + dateBadge(f.key) + '</span>' +
           '<span class="cond-inp-box"><input type="text" class="' + (condHasUnit(vOf(f.key), f.unitKey) ? "has-unit" : "") + '" inputmode="numeric" autocomplete="off" spellcheck="false" data-cond-field="' + f.key + '" data-cond-unit="' + f.unitKey + '" aria-label="' + attr(m + '호기 ' + biText(f.k)) + '" placeholder="—" value="' + attr(vOf(f.key)) + '"><span class="cond-unit" aria-hidden="true">' + esc(unitLabel(f.unitKey)) + '</span></span></label>');
         return;
       }
-      out.push('<label class="cond-field"><span class="cl">' + bi(f.k) + '</span><input type="text" data-cond-field="' + f.key + '" aria-label="' + attr(m + '호기 ' + biText(f.k)) + '" placeholder="—" autocomplete="off" value="' + attr(vOf(f.key)) + '"></label>');
+      out.push('<label class="cond-field"><span class="cl">' + bi(f.k) + dateBadge(f.key) + '</span><input type="text" data-cond-field="' + f.key + '" aria-label="' + attr(m + '호기 ' + biText(f.k)) + '" placeholder="—" autocomplete="off" value="' + attr(vOf(f.key)) + '"></label>');
     });
     return out.join("");
   }
@@ -5723,7 +5964,7 @@
       if (status) status.textContent = biText(cond.dirty[mKey] ? "ed.condStatusDirty" : saved ? "ed.condStatusSaved" : data ? "ed.condStatusSheet" : "ed.condStatusNone", { m: m });
       if (warning) warning.innerHTML = !data ? '<p class="cond-warning">' + bi("ed.condWarn", { m: m }) + '</p>' : "";
       fields.innerHTML = CONDITION_GROUPS.map(function (group) {
-        var gHtml = '<div class="cond-group"><h3>' + bi(group.tk) + '</h3><div class="cond-fields">' + condFieldsInnerHtml(group, cond.byMachine[mKey] || {}, m) + '</div></div>';
+        var gHtml = '<div class="cond-group"><h3>' + bi(group.tk) + '</h3><div class="cond-fields">' + condFieldsInnerHtml(group, cond.byMachine[mKey] || {}, m, (cond.hist && cond.hist[mKey]) || {}) + '</div></div>';
         /* 인젝션 압,속 (압력% | 속도%) card sits right below 위치 설정 */
         if (group.tk === "cond.g1") gHtml += injPsCardHtml(m, (cond.injPs && cond.injPs[mKey]) || null);
         return gHtml;
@@ -7556,7 +7797,7 @@
           var full = getItemFull(state.detail.id);
           if (!full) return;
           var slot = $("#grid-table-slot");
-          if (slot) slot.innerHTML = renderGridTable(full.grid, state.detail.query, state.detail.machine, state.detail.showAllCols);
+          if (slot) slot.innerHTML = renderGridTable(full.grid, state.detail.query, state.detail.machine, state.detail.showAllCols, state.detail.id);
         })();
         break;
       /* 2026-12-25 #9628 — 압력·속도 toolbar button: open/close the 8-row
@@ -8196,6 +8437,9 @@
     getSuggestions: getSuggestions,
     getLiveResults: getLiveResults,
     getCondition: getCondition,
+    condHistoryMap: condHistoryMap,
+    condHistPush: condHistPush,
+    localYmd: localYmd,
     getStandard: getStandard,
     getStats: getStats,
     buildStandardSheet: buildStandardSheet,

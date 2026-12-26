@@ -4,8 +4,8 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v13"; /* v13 (#12522/#12541/#12583/#12621/#12638): 압력·속도 pill + 인젝션 압,속 / 가스배기 압력·속도 panel now follow the selected machine (highlightMachine) instead of the focused Excel columns — visible for ALL 353 items × 20 machines (71–90호기), incl. out-of-range machines (e.g. 2520431 mold 13 @ 82호기) and empty-grid items; 내 호기만 보기 / 전체 열 보기 (toggle-grid-cols) still only when the sheet has the machine's columns. Data Center cards + Detail 호기 범위 badge show 71–90호기 (legacy 71–80 / 81–90 half-range no longer shown as a limit; seed data untouched); editor 시트 미리보기 follows the active tab — 기본·사진 → 성형조건표 + 체크시트 together, 성형조건표 → Page 1 only, 체크시트 → Page 2 only. Also carries v12: Owner Master-PIN sheet cell editor (sheet_patch:*), icon-only intro buttons, home-dark-bg overscroll. */
-/* previous: shinsung-pwa-v12 */
+var CACHE_NAME = "shinsung-pwa-v14"; /* v14 (#12736/#12699/#12693/#12783): gas-vent label renamed to 가스 배출 across all 21 language packs (sl.gasVent; saved values + seed.js untouched); Data Center 성형조건표 editor groups 작성 · 검토 · 승인 · 배포본 into a bordered 결재 · 배포 card (se.secSign, 21 packs); 기존 | 변경 | 변경 rolling history — saving a changed field fills 변경1 → 변경2, and when both are full the window slides (기존 ← old 변경1, 변경1 ← old 변경2, 변경2 ← new) with YYYY-MM-DD save-date badges under each column header (전체 표 보기) and beside changed fields in the 기계 조건 editor, stored inside the synced cond_patch → __hist (Firebase sync + JSON backup); 성형조건표 A4 sheet side margins tightened (p1-frame left/right 108.78px → 14px, width 903.88 → 1094px, vertically centred). Also carries v13: 압력·속도 pill + panel for the selected machine on every item (353×20), Data Center + Detail 71–90호기 badges, 3-tab 시트 미리보기; v12 Owner sheet cell editor (sheet_patch:*). */
+/* previous: shinsung-pwa-v13 */
 var PRECACHE = [
   "./",
   "index.html",
