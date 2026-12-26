@@ -2463,7 +2463,13 @@
       return ((bySource.get(b) || []).length - (bySource.get(a) || []).length) || a.localeCompare(b);
     })[0] || "";
     var familyOtherFile = machine > 0 && sources.some(function (s) { return sourceRange(s) !== null; }) && !sources.some(function (s) { return inMachineRange(s, machine); });
-    var bestByMold = new Map();
+    /* sw v15 (#12837) — same code, genuinely different molds (e.g. Aa0:
+       55499-S2AA0 · id 28 DYNAMIC DEMPER / LX3, MX5,MQ4i vs id 106
+       D/DAMPER / TMA PE). When one mold number's rows are the same exact
+       code with NO explicit trailing mold number and a different non-empty
+       차종 (car), they are separate molds — give each its own number
+       (1, 2, …) and a short car/name hint instead of collapsing them. */
+    var bucketRows = new Map();
     sources.forEach(function (src) {
       var fileRows = bySource.get(src) || [];
       var fileMolds = assignMoldNumbers(fileRows);
@@ -2471,12 +2477,57 @@
       fileRows.forEach(function (row) {
         var mold = fileMolds.get(row.id);
         if (mold === undefined) return;
-        var prev = bestByMold.get(mold);
-        if (!prev || score > prev.score) bestByMold.set(mold, { row: row, score: score });
+        var arr = bucketRows.get(mold);
+        if (!arr) { arr = []; bucketRows.set(mold, arr); }
+        arr.push({ row: row, score: score });
       });
     });
-    var choices = Array.from(bestByMold.entries()).sort(function (a, b) { return a[0] - b[0]; }).map(function (entry) {
-      return Object.assign({}, entry[1].row, { moldNumber: entry[0] });
+    var normCar = function (v) {
+      return String(v || "").replace(/\([^)]*\)/g, " ").toLowerCase().replace(/[^a-z0-9\uac00-\ud7a3]/g, "");
+    };
+    var chosen = [];
+    var splitBuckets = [];
+    var usedNumbers = {};
+    bucketRows.forEach(function (entries, mold) {
+      var rows = [];
+      entries.forEach(function (e) {
+        if (!rows.some(function (x) { return Number(x.id) === Number(e.row.id); })) rows.push(e.row);
+      });
+      var codeSet = {};
+      var carSet = {};
+      var explicit = false;
+      rows.forEach(function (r) {
+        codeSet[normalizeCode(r.code) || ("#" + r.id)] = true;
+        var c = normCar(r.car);
+        if (c) carSet[c] = true;
+        if (extractMoldNumber(r)) explicit = true;
+      });
+      var distinctSameCode = rows.length > 1 && Object.keys(codeSet).length === 1 && Object.keys(carSet).length > 1 && !explicit;
+      if (distinctSameCode) {
+        splitBuckets.push({ mold: mold, rows: rows.slice().sort(function (a, b) { return a.id - b.id; }) });
+      } else {
+        var best = null;
+        entries.forEach(function (e) { if (!best || e.score > best.score) best = e; });
+        if (best) { chosen.push({ row: best.row, moldNumber: mold }); usedNumbers[mold] = true; }
+      }
+    });
+    splitBuckets.sort(function (a, b) { return a.mold - b.mold; }).forEach(function (s) {
+      var first = true;
+      s.rows.forEach(function (row) {
+        var num;
+        if (first && !usedNumbers[s.mold]) num = s.mold;
+        else { num = 1; while (usedNumbers[num]) num++; }
+        usedNumbers[num] = true;
+        first = false;
+        var hint = clean(row.car) || clean(row.name) || "";
+        chosen.push({ row: row, moldNumber: num, hint: hint });
+      });
+    });
+    chosen.sort(function (a, b) { return a.moldNumber - b.moldNumber; });
+    var choices = chosen.map(function (c) {
+      var outRow = Object.assign({}, c.row, { moldNumber: c.moldNumber });
+      if (c.hint) outRow.moldHint = c.hint;
+      return outRow;
     });
     return { choices: choices, familySource: familySource, familyOtherFile: familyOtherFile, familyKey: matchedKey };
   }
@@ -2557,9 +2608,10 @@
     var h = state.home;
     var machine = h.machine;
     var q = h.query.trim();
-    var out = { options: [], map: {}, mode: "source", family: null };
+    var out = { options: [], map: {}, hints: {}, mode: "source", family: null };
     if (machine === null) return out;
     var map = {};
+    var hints = {};
     var mode = "source";
     var fam = null;
     var addChoice = function (c) {
@@ -2568,6 +2620,7 @@
       var arr = map[n] = map[n] || [];
       var dup = arr.some(function (x) { return Number(x.id) === Number(c.id); });
       if (!dup) arr.push(c);
+      if (c.moldHint && !hints[n]) hints[n] = c.moldHint;
     };
     if (q) {
       fam = findFamilyChoices(q, machine);
@@ -2600,6 +2653,7 @@
     }
     out.options = Object.keys(map).map(Number).filter(function (n) { return isFinite(n); }).sort(function (a, b) { return a - b; });
     out.map = map;
+    out.hints = hints;
     out.mode = mode;
     out.family = fam;
     return out;
@@ -2713,8 +2767,15 @@
     if (!ps.options.length) {
       return html + '<p class="mold-empty">' + bi("home.moldEmpty") + '</p>' + moldOkBtnHtml(false) + '</div>';
     }
-    html += '<div class="mold-chips mold-chips-panel" role="group" aria-label="' + attr(biText("home.moldGridAria")) + '">' +
+    var moldHints = ps.hints || {};
+    var anyMoldHint = ps.options.some(function (m) { return !!moldHints[m]; });
+    html += '<div class="mold-chips mold-chips-panel' + (anyMoldHint ? " has-hints" : "") + '" role="group" aria-label="' + attr(biText("home.moldGridAria")) + '">' +
       ps.options.map(function (m) {
+        var hint = moldHints[m] ? String(moldHints[m]) : "";
+        if (hint) {
+          return '<button type="button" class="mold-chip mold-chip-hint" data-mold-pick="' + m + '" aria-pressed="' + (n === m ? "true" : "false") + '" aria-label="' + attr(biText("home.moldPickAria", { n: m }) + " " + hint) + '">' +
+            '<span class="mold-chip-num">' + m + '</span><span class="mold-chip-sub">' + esc(hint) + '</span></button>';
+        }
         return '<button type="button" class="mold-chip" data-mold-pick="' + m + '" aria-pressed="' + (n === m ? "true" : "false") + '" aria-label="' + attr(biText("home.moldPickAria", { n: m })) + '">' + m + '</button>';
       }).join("") + '</div>';
     if (hasMold && list.length > 1) {
@@ -4334,6 +4395,21 @@
     return out;
   }
 
+  /* sw v15 (#12077/#12851) — real 금형 사진 from the user's own Drive Excel
+     workbook (data/mold_images.js, 172 items / 60 distinct photos). Only
+     items whose workbook really has a mold photo are in the map; every
+     other item stays cleanly empty (#9294). A user-uploaded
+     std_patch:<id>.moldPhotoData always wins over this fallback. */
+  function driveMoldPhotoFor(item) {
+    try {
+      var bag = window.__SHINSUNG_MOLD_IMAGES__;
+      if (!bag || !bag.items || !bag.photos) return "";
+      var id = item && item.id != null ? String(item.id) : "";
+      var hash = bag.items[id];
+      return hash && bag.photos[hash] ? bag.photos[hash] : "";
+    } catch (e) { return ""; }
+  }
+
   function standardContext(id, machine) {
     var full = getItemFull(id);
     var item = full ? full.item : ITEM_BY_ID.get(Number(id));
@@ -4345,7 +4421,7 @@
     /* Whenever no 제품사진 was uploaded in the Data Center, use the
        item's own bundled Excel photo for the 제품 사진 cell. */
     var productPhotoUrl = std.productPhotoData || itemImage;
-    var moldPhotoUrl = std.moldPhotoData || "";
+    var moldPhotoUrl = std.moldPhotoData || driveMoldPhotoFor(item);
     var fields = standardPrefillFields(item, std.fields, full, machine);
     return { item: item, std: std, fields: fields, is2520431: is2520431, sheetHtml: buildStandardSheet(item, fields, moldPhotoUrl, productPhotoUrl) };
   }
@@ -8441,6 +8517,7 @@
     condHistPush: condHistPush,
     localYmd: localYmd,
     getStandard: getStandard,
+    driveMoldPhotoFor: driveMoldPhotoFor,
     getStats: getStats,
     buildStandardSheet: buildStandardSheet,
     standardContext: standardContext,

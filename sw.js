@@ -4,8 +4,8 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v14"; /* v14 (#12736/#12699/#12693/#12783): gas-vent label renamed to 가스 배출 across all 21 language packs (sl.gasVent; saved values + seed.js untouched); Data Center 성형조건표 editor groups 작성 · 검토 · 승인 · 배포본 into a bordered 결재 · 배포 card (se.secSign, 21 packs); 기존 | 변경 | 변경 rolling history — saving a changed field fills 변경1 → 변경2, and when both are full the window slides (기존 ← old 변경1, 변경1 ← old 변경2, 변경2 ← new) with YYYY-MM-DD save-date badges under each column header (전체 표 보기) and beside changed fields in the 기계 조건 editor, stored inside the synced cond_patch → __hist (Firebase sync + JSON backup); 성형조건표 A4 sheet side margins tightened (p1-frame left/right 108.78px → 14px, width 903.88 → 1094px, vertically centred). Also carries v13: 압력·속도 pill + panel for the selected machine on every item (353×20), Data Center + Detail 71–90호기 badges, 3-tab 시트 미리보기; v12 Owner sheet cell editor (sheet_patch:*). */
-/* previous: shinsung-pwa-v13 */
+var CACHE_NAME = "shinsung-pwa-v15"; /* v15 (#12837/#12077/#12851/#12895): Home Search Aa0 and any same-code 2+ distinct molds → 금형 선택 1, 2 … chips with a car/name hint (55499-S2AA0: 1 = LX3, MX5,MQ4i → id 28, 2 = TMA PE → id 106, on any 71–90호기) — only genuinely different records (no explicit trailing mold number, different 차종) split; 172 items get their REAL 금형 사진 from the user's Drive Excel workbooks (data/mold_images.js, 60 distinct photos deduped by hash, max 600px JPEG q70; custom std_patch:<id>.moldPhotoData always wins; items without a workbook mold photo stay empty); light sub-page top bars (detail-top / std-page-top) are solid opaque #eef3ee (var(--bg)) sticky bars with no backdrop blur, matching #sa-top-mask. Also carries v14: 가스 배출 label (21 langs), 결재 · 배포 card, 기존|변경|변경 rolling history + dates, A4 side margins 14px. */
+/* previous: shinsung-pwa-v14 */
 var PRECACHE = [
   "./",
   "index.html",
@@ -18,6 +18,7 @@ var PRECACHE = [
   "intro.webp",
   "data/seed.js",
   "data/images.js",
+  "data/mold_images.js",
   "data/i18n.js",
   "data/intro.js",
   "data/sync.js"
