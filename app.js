@@ -2897,6 +2897,18 @@
       window.scrollTo(0, 0);
       return;
     }
+    /* 2026-12-26 #12638 — 체크시트 미리보기 opened from the Data Center editor:
+       going back returns to that editor on its 체크시트 tab. */
+    if (state.checkSheet.from === "editor" && state.editItem && state.editItem.id != null) {
+      var ed = state.editItem;
+      ed.tab = "p2";
+      ed.draft = null;
+      ed.savedMsg = true;
+      state.view = "editItem";
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
     state.view = "detail";
     state.detail.id = state.checkSheet.id;
     render();
@@ -3369,12 +3381,16 @@
   }
 
   function renderGridTable(grid, query, highlightMachine, showAllCols) {
+    grid = grid || [];
     var maxCols = 0;
-    grid.forEach(function (row) { if (row.length > maxCols) maxCols = row.length; });
-    if (!grid.length || maxCols === 0) return '<p class="grid-empty">' + bi("detail.gridEmpty") + '</p>';
+    grid.forEach(function (row) { if (row && row.length > maxCols) maxCols = row.length; });
+    /* sw v13 (#12522/#12541) — an empty/missing grid no longer returns early:
+       the 압력·속도 toolbar + panel below still render whenever a machine is
+       selected (highlightMachine), even though there are no columns/rows. */
+    var gridEmpty = (!grid.length || maxCols === 0);
 
     var focusCols = null;
-    if (highlightMachine > 0) {
+    if (!gridEmpty && highlightMachine > 0) {
       var machineCol = -1, standardCol = -1;
       grid.slice(0, 8).forEach(function (row) {
         row.forEach(function (cell, c) {
@@ -3411,19 +3427,28 @@
     var cols = wantedCols.filter(function (c) { return bodyRows.some(function (row) { return clean(row[c] || ""); }); });
 
     var html = '';
-    if (focusCols) {
-      var msg = showAllCols
-        ? (machinesInGrid.length > 1 ? bi("detail.gridAllRange", { range: Math.min.apply(null, machinesInGrid) + "–" + Math.max.apply(null, machinesInGrid) }) : bi("detail.gridAll"))
-        : bi("detail.gridOnly", { m: highlightMachine });
+    /* 2026-12-26 #12522/#12541 (IMG_8200/IMG_8201, sw v13) — the 압력·속도 pill
+       + 인젝션 압,속 / 가스배기 압력·속도 panel belong to the selected machine
+       (highlightMachine), NOT to the focused Excel columns. When that machine
+       is outside the item's sheet range (e.g. 2520431 mold 13 @ 82호기 → sheet
+       has only 71–80호기) focusCols is null: keep hiding 내 호기만 보기 / 전체
+       표 보기 (toggle-grid-cols) but still render the 압력·속도 button + panel. */
+    if (focusCols || highlightMachine) {
+      var msg = focusCols
+        ? (showAllCols
+          ? (machinesInGrid.length > 1 ? bi("detail.gridAllRange", { range: Math.min.apply(null, machinesInGrid) + "–" + Math.max.apply(null, machinesInGrid) }) : bi("detail.gridAll"))
+          : bi("detail.gridOnly", { m: highlightMachine }))
+        : (machinesInGrid.length > 1 ? bi("detail.gridAllRange", { range: Math.min.apply(null, machinesInGrid) + "–" + Math.max.apply(null, machinesInGrid) }) : "");
       /* 2026-12-25 #9628 — 압력·속도 pill sits right beside 내 호기만 보기 and
          toggles the in-fold 인젝션 압,속 panel (active while the card shows). */
       var psOn = injPsCardShown(state.detail.id, highlightMachine);
-      html += '<div class="grid-meta"><p>' + msg + '</p><div class="grid-meta-btns">' +
-        '<button type="button" class="grid-toggle" data-action="toggle-grid-cols">' + bi(showAllCols ? "detail.onlyMyMech" : "detail.showAllCols") + '</button>' +
+      html += '<div class="grid-meta">' + (msg ? '<p>' + msg + '</p>' : '') + '<div class="grid-meta-btns">' +
+        (focusCols ? '<button type="button" class="grid-toggle" data-action="toggle-grid-cols">' + bi(showAllCols ? "detail.onlyMyMech" : "detail.showAllCols") + '</button>' : '') +
         '<button type="button" class="grid-toggle grid-toggle-ps' + (psOn ? " is-on" : "") + '" data-action="toggle-injps" aria-pressed="' + (psOn ? "true" : "false") + '" aria-label="' + attr(biText("injps.btnAria")) + '">' + bi("injps.btn") + '</button>' +
         '</div></div>';
       if (state.detail.psOpen) html += injPsPanelHtml(state.detail.id, highlightMachine) + gasPsPanelHtml(state.detail.id, highlightMachine);
     }
+    if (gridEmpty) return html + '<p class="grid-empty">' + bi("detail.gridEmpty") + '</p>';
     html += '<div class="grid-wrap"><table class="grid-table"><tbody>';
     var normCell = function (v) { return clean(v).replace(/\s+/g, ""); };
     var cellText = function (v) {
@@ -3544,7 +3569,7 @@
 
     var badge;
     if (item.isUserAdded) badge = bi("home.userAdded");
-    else if (full.mergedSource && full.machineRange.length > 1) badge = bi("detail.mergedBadge", { min: Math.min.apply(null, full.machineRange), max: Math.max.apply(null, full.machineRange) });
+    else if (full.mergedSource && full.machineRange.length > 1) badge = bi("detail.mergedBadge", { min: item.isUserAdded ? Math.min.apply(null, full.machineRange) : 71, max: item.isUserAdded ? Math.max.apply(null, full.machineRange) : 90 });
     else badge = esc(shortSource(item.source));
 
     var html = '<main class="page">' +
@@ -3585,7 +3610,7 @@
         /* #10400 — never render .xls/.xlsx source-file / sheet-name captions in the UI; the
            original source stays untouched inside data/seed.js for traceability only. */
         '<p class="source-foot">' + (item.isUserAdded ? bi("detail.userAddedItem") + ' · ' : '') +
-          bi("detail.machineRangeLabel") + ': <span class="mono sv">' + (full.machineRange && full.machineRange.length ? Math.min.apply(null, full.machineRange) + '–' + Math.max.apply(null, full.machineRange) + '호기' : esc(biText("detail.emptyRange"))) + '</span>' +
+          bi("detail.machineRangeLabel") + ': <span class="mono sv">' + (full.machineRange && full.machineRange.length ? esc(itemUsableRangeLabel(item, full.machineRange)) : esc(biText("detail.emptyRange"))) + '</span>' +
           (item.updatedAt ? ' · ' + esc(biText("detail.lastEdit")) + ': ' + esc(formatDate(item.updatedAt)) : '') + '</p>' +
       '</div></section>' +
       machineTableHtml(full.machineTable, highlightMachine) +
@@ -3594,7 +3619,11 @@
          open; when the 압력·속도 panel is open the in-fold panel shows it. */
       '<div id="injps-auto-slot">' + ((!d.psOpen && injPsHasSaved(item.id, highlightMachine)) ? injPsDetailHtml(item.id, highlightMachine) : "") + '</div>' +
       '<div id="gasps-auto-slot">' + ((!d.psOpen && gasPsHasSaved(item.id, highlightMachine)) ? gasPsDetailHtml(item.id, highlightMachine) : "") + '</div>' +
-      ((item.isUserAdded && item.grid.length === 0) ? '' :
+      /* sw v13 (#12522/#12541) — the grid fold (and its 압력·속도 toolbar) is
+         still omitted for a user-added item that has no grid when no machine
+         is selected; once a machine is selected it renders with the grid-empty
+         note + the 압력·속도 pill for that machine. */
+      ((item.isUserAdded && !(item.grid && item.grid.length) && !highlightMachine) ? '' :
         '<details class="fold" id="grid-fold"' + (d.psOpen ? ' open' : '') + '><summary><span>' + bi("detail.fullTable") + '</span><span class="chev" aria-hidden="true">▾</span></summary>' +
         '<div class="fold-body" id="grid-table-slot">' + renderGridTable(full.grid, d.query, highlightMachine, d.showAllCols) + '</div></details>') +
       '</main>';
@@ -4301,7 +4330,7 @@
      (with a fallback timer for WebViews that never fire it). */
   function currentPrintCode() {
     var id = null;
-    if (state.view === "standard" && state.standard && state.standard.id != null) id = state.standard.id;
+    if ((state.view === "standard" || state.view === "previewBoth") && state.standard && state.standard.id != null) id = state.standard.id;
     else if (state.view === "checkSheet" && state.checkSheet && state.checkSheet.id != null) id = state.checkSheet.id;
     else if (state.view === "detail" && state.detail && state.detail.id != null) id = state.detail.id;
     var it = id != null ? ITEM_BY_ID.get(Number(id)) : null;
@@ -4380,6 +4409,69 @@
     applyStdZoom("inline");
   }
 
+  /* 2026-12-26 #12638 (IMG_8203, sw v13) — Data Center editor 시트 미리보기
+     from the 기본 · 사진 tab: BOTH sheets together — 성형조건표 (Page 1) on top,
+     체크시트 (Page 2) beneath. Each card keeps its own zoom (Page 1 overlay /
+     Page 2 overlay) and its own split print button (조건표 인쇄 / 체크시트 인쇄).
+     Touched ONLY by the editor preview; worker Detail stays single-page (#12021). */
+  function renderPreviewBoth() {
+    var app = $("#app");
+    var st = state.standard || {};
+    var ctx = standardContext(st.id, st.machine || 0);
+    var chk = checkContext(st.id);
+    if (!ctx && !chk) {
+      app.innerHTML = '<main class="page"><button type="button" class="btn-back" data-action="std-back">← ' + bi("ed.back") + '</button><div class="message-card" style="margin-top:12px">' + bi("detail.notFound") + '</div></main>';
+      return;
+    }
+    var preview = ctx ? stdSheetWrapHtml(stdPreviewInnerHtml(ctx, st), "inline") : '';
+    var scale = Number(state.chkZoom) || 1;
+    var p1Card = ctx ? '<section class="std-card" id="preview-p1-card">' +
+        '<div class="std-head"><div class="std-icon-tile">' + DOC_ICON_SVG + '</div><div class="std-head-main"><h2>' + bi("std.title") + '</h2>' +
+          '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
+        '<div class="std-actions no-print">' +
+          refreshBtnHtml() +
+          '<button type="button" class="btn btn-ghost" data-action="std-zoom" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
+          printSplitBtnHtml("std-print-btn std-print-btn-p1", "p1") +
+        '</div>' +
+        '<div class="print-sheet" id="print-sheet" role="button" tabindex="0" aria-label="' + attr(biText("std.previewAria")) + '"><div id="print-sheet-slot" class="a4-scroll">' + preview + '</div></div>' +
+        '<p class="std-note no-print">' + bi("std.note") + '</p>' +
+      '</section>' : '';
+    var p2Card = chk ? '<section class="std-card std-page2" id="preview-p2-card">' +
+        '<div class="std-head"><div class="std-icon-tile">' + DOC_ICON_SVG + '</div><div class="std-head-main"><h2>' + bi("cs.title") + '</h2>' +
+          '<p>' + esc(chk.item.code) + (clean(chk.item.name) ? '<span class="nm"> · ' + esc(clean(chk.item.name)) + '</span>' : '') + '</p></div></div>' +
+        '<div class="std-actions no-print">' +
+          refreshBtnHtml() +
+          '<button type="button" class="btn btn-ghost" data-action="chk-zoom-view" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
+          printSplitBtnHtml("std-print-btn std-print-btn-p2", "p2") +
+        '</div>' +
+        '<div class="print-sheet chk-print std-page2-sheet" id="preview-p2-sheet" role="button" tabindex="0" aria-label="' + attr(biText("cs.title") + " — " + biText("std.zoomAria")) + '"><div class="chk-scroll" id="chk-scroll">' +
+          '<div class="chk-stage" id="chk-stage"><div class="chk-sheet" id="chk-sheet" style="--chk-zoom:' + scale + '">' + chk.html + '</div></div>' +
+        '</div></div>' +
+        '<p class="std-note no-print">' + bi("std.note") + '</p>' +
+      '</section>' : '';
+    app.innerHTML = '<main class="page">' +
+      '<div class="std-page-top"><button type="button" class="btn-back" data-action="std-back">← ' + bi("ed.back") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+      p1Card + p2Card +
+      '</main>';
+    if (ctx) {
+      var sheetEl = $("#print-sheet");
+      if (sheetEl && sheetEl.addEventListener) {
+        sheetEl.addEventListener("click", function () { openStdZoom(); });
+        sheetEl.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openStdZoom(); } });
+      }
+      state.stdZoom.inline = 1;
+      applyStdZoom("inline");
+    }
+    if (chk) {
+      fitCheckSheets();
+      var p2El = $("#preview-p2-sheet");
+      if (p2El && p2El.addEventListener) {
+        p2El.addEventListener("click", function () { openChkZoom(); });
+        p2El.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openChkZoom(); } });
+      }
+    }
+  }
+
   /* Owner 편집 모드 — in the zoom overlay a tap on a tagged cell opens the
      cell editor (edit OFF → the overlay behaves exactly as before). */
   function bindSheetEditOverlayTap(sheet) {
@@ -4435,7 +4527,7 @@
      same slim 2-row header (code | 🔄 | 체크시트 인쇄 | ✕  /  − 100% + 맞춤 ·
      "2026년 12월 · 81호기" badge). */
   function openChkZoom() {
-    var id = (state.view === "checkSheet" && state.checkSheet && state.checkSheet.id != null) ? state.checkSheet.id : null;
+    var id = ((state.view === "checkSheet" || state.view === "previewBoth") && state.checkSheet && state.checkSheet.id != null) ? state.checkSheet.id : null;
     if (id == null) return;
     var ctx = checkContext(id);
     if (!ctx) return;
@@ -4881,12 +4973,29 @@
     var ms = Array.isArray(i.machineRange) && i.machineRange.length ? i.machineRange.slice() : Object.keys(i.machines || {}).map(Number);
     ms = ms.map(Number).filter(function (n) { return isFinite(n) && n > 0; }).sort(function (a, b) { return a - b; });
     if (!ms.length) return "";
+    /* 2026-12-26 #12621 (IMG_8202, sw v13) — every Excel item runs on ALL
+       71–90호기 machines in the factory; the legacy workbook filename range
+       (71–80호기 / 81–90호기) must not read like a restriction. Seed items
+       always show 71–90호기; a user-added item keeps its own chosen machines
+       (the owner literally picked them). */
+    if (!i.isUserAdded) return "71–90호기";
     var uniq = [];
     ms.forEach(function (n) { if (uniq.indexOf(n) < 0) uniq.push(n); });
     var lo = uniq[0], hi = uniq[uniq.length - 1];
     if (uniq.length === 1) return lo + "호기";
     if (uniq.length === hi - lo + 1) return lo + "–" + hi + "호기";
     return uniq.slice(0, 3).join("·") + (uniq.length > 3 ? "…" : "") + "호기";
+  }
+  /* 2026-12-26 #12621 — the machine range a seed item is usable on: ALL
+     71–90호기 (the sheet's legacy half-range is never shown as a limit).
+     A user-added item keeps its own chosen machines; an item with no
+     machine data at all stays empty (""). */
+  function itemUsableRangeLabel(item, range) {
+    var rng = Array.isArray(range) ? range.filter(function (n) { return isFinite(Number(n)) && Number(n) > 0; }) : [];
+    if (!rng.length) return "";
+    if (item && !item.isUserAdded) return "71–90호기";
+    var lo = Math.min.apply(null, rng.map(Number)), hi = Math.max.apply(null, rng.map(Number));
+    return lo === hi ? lo + "호기" : lo + "–" + hi + "호기";
   }
 
   function renderDcList() {
@@ -6756,7 +6865,7 @@
     }
     var scale = Number(state.chkZoom) || 1;
     app.innerHTML = '<main class="page">' +
-      '<div class="std-page-top"><button type="button" class="btn-back" data-action="chk-back">← ' + bi("std.backDetail") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
+      '<div class="std-page-top"><button type="button" class="btn-back" data-action="chk-back">← ' + bi(st.from === "editor" ? "ed.back" : "std.backDetail") + '</button><span class="spacer"></span>' + langPillHtml(true) + '</div>' +
       '<section class="std-card">' +
         '<div class="std-head"><div class="std-icon-tile">' + DOC_ICON_SVG + '</div><div class="std-head-main"><h2>' + bi("cs.title") + '</h2>' +
           '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
@@ -7498,7 +7607,21 @@
           state.standard = { id: Number(ed.id), showOriginal: false, machine: m || 0, fromEditor: true, editorTab: tab || "basic" };
           state.stdZoom.inline = 1;
           state.stdZoom.overlay = 1;
-          state.view = "standard";
+          /* 2026-12-26 #12638 (IMG_8203, sw v13) — the Data Center editor's
+             시트 미리보기 follows the active tab: 기본 · 사진 → BOTH sheets
+             (성형조건표 + 체크시트), 성형조건표 → ONLY Page 1, 체크시트 →
+             ONLY Page 2. Worker Detail view keeps its strict single-page split. */
+          if (tab === "p2") {
+            state.checkSheet = { id: Number(ed.id), from: "editor" };
+            state.chkZoom = 1;
+            state.view = "checkSheet";
+          } else if (tab === "p1") {
+            state.view = "standard";
+          } else {
+            state.checkSheet = { id: Number(ed.id), from: "editor" };
+            state.chkZoom = 1;
+            state.view = "previewBoth";
+          }
           closeZoom();
           render();
           window.scrollTo(0, 0);
@@ -7562,6 +7685,7 @@
       case "home": renderHome(); break;
       case "detail": renderDetail(); break;
       case "standard": renderStandard(); break;
+      case "previewBoth": renderPreviewBoth(); break;
       case "dataCenter": renderDataCenter(); break;
       case "editItem": renderItemEditorView(); break;
       case "editStandard": renderStandardEditor(); break;

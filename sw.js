@@ -4,8 +4,8 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v12"; /* v12 (#12395/#12403/#12433/#12445): Owner Master-PIN sheet cell editor — ✏️ 편집 pill on 성형조건표 (P1) + 체크시트 (P2) toolbars (Owner only; Public/Editor see nothing), tap any cell/label → bottom-sheet editor (내용 textarea, 적용 범위 이 품목만/전체 공통, 글자 크기 −/+, 굵게, 정렬, 글자 색, 배경 색, 이 칸 초기화 / 전체 초기화) saved to synced sheet_patch:global|item:<id>:p1|p2 (Firebase live sync + backup + pre-print pull), rendered inline + zoom overlay + @media print with !important inline styles; intro splash action buttons are icon-only circles (🔊/🔇 · ✕, aria-label+title); dark Home overscroll html.home-dark-bg (html/body #0c203f→#07162b gradient + dynamic theme-color #0c203f / #eef3ee). Also carries v10/v11: zoom overlay premium spacing, iPhone status-bar solid mask, equal-size 온도/측온도, bounded editor grid. */
-/* previous: shinsung-pwa-v11 */
+var CACHE_NAME = "shinsung-pwa-v13"; /* v13 (#12522/#12541/#12583/#12621/#12638): 압력·속도 pill + 인젝션 압,속 / 가스배기 압력·속도 panel now follow the selected machine (highlightMachine) instead of the focused Excel columns — visible for ALL 353 items × 20 machines (71–90호기), incl. out-of-range machines (e.g. 2520431 mold 13 @ 82호기) and empty-grid items; 내 호기만 보기 / 전체 열 보기 (toggle-grid-cols) still only when the sheet has the machine's columns. Data Center cards + Detail 호기 범위 badge show 71–90호기 (legacy 71–80 / 81–90 half-range no longer shown as a limit; seed data untouched); editor 시트 미리보기 follows the active tab — 기본·사진 → 성형조건표 + 체크시트 together, 성형조건표 → Page 1 only, 체크시트 → Page 2 only. Also carries v12: Owner Master-PIN sheet cell editor (sheet_patch:*), icon-only intro buttons, home-dark-bg overscroll. */
+/* previous: shinsung-pwa-v12 */
 var PRECACHE = [
   "./",
   "index.html",
