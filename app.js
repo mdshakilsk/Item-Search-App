@@ -124,6 +124,14 @@
   var LABEL_GROUPS = [
     { id: "tabs", titleKey: "lbl.gTabs", items: ["ed.tabBasic", "ed.tabP1", "ed.tabP2"] },
     { id: "basic", titleKey: "lbl.gBasic", items: ["cs.formMeta", "ed.code", "ed.name", "ed.car", "ed.rubber", "ed.cv", "ed.client", "ed.note"] },
+    /* sw v16 (#12914, IMG_8212) — ALL editor form field labels & section headers
+       (temperature / time / pressure·nozzle·equipment / basic·approval·revision).
+       Every key is an existing 21-pack i18n key, so K()/L()/bi() everywhere in
+       the editor shows the owner's custom text immediately. */
+    { id: "temp", titleKey: "lbl.gTemp", fold: true, items: ["cond.g5", "se.heatUpper", "se.heatLower", "se.moldTempUpper", "se.moldTempLower", "sl.chamberTemp", "sl.sprueTemp"] },
+    { id: "time", titleKey: "lbl.gTime", fold: true, items: ["cond.g4", "sl.cureTime", "sl.chargeTime", "sl.injTime", "sl.moldOpenTime", "sl.gasVent"] },
+    { id: "press", titleKey: "lbl.gPressEquip", fold: true, items: ["p1.gPress", "sl.injPressure", "sl.nozzle", "p1.gInfo", "sl.equipment", "sl.material"] },
+    { id: "meta", titleKey: "lbl.gMetaSign", fold: true, items: ["se.sec1", "sl.car", "sl.name", "sl.code", "sl.processNo", "sl.processName", "sl.cycleTime", "sl.prodPerHour", "sl.cv", "sl.yearlyQty", "se.secSign", "sl.written", "sl.reviewed", "sl.approved", "sl.distribution", "se.sec2"] },
     { id: "buttons", titleKey: "lbl.gButtons", items: ["ed.previewBtn", "std.printP1", "std.printP2"] }
   ];
   var LABEL_KEYS = [];
@@ -939,6 +947,13 @@
           '<button type="button" class="lbl-row-reset" data-action="label-field-reset" data-label-key="' + attr(key) + '" aria-label="' + attr(biText("lbl.rowReset") + " — " + def) + '" title="' + attr(biText("lbl.rowReset")) + '"' + (changed ? "" : " disabled") + '>↺</button>' +
         '</div>';
       }).join("");
+      if (g.fold) {
+        /* sw v16 (#12914) — the new editor-form label categories are neat
+           collapsible <details> groups; the open state survives re-renders. */
+        var foldOpen = state.dc.labelFold ? !!state.dc.labelFold[g.id] : (g.id === "temp");
+        return '<details class="lbl-group lbl-fold" data-lbl-group="' + attr(g.id) + '"' + (foldOpen ? " open" : "") + '>' +
+          '<summary class="owner-subhead lbl-fold-sum">' + bi(g.titleKey) + '<span class="lbl-fold-n">' + g.items.length + '</span></summary>' + rows + '</details>';
+      }
       return '<div class="lbl-group" data-lbl-group="' + attr(g.id) + '"><h4 class="owner-subhead">' + bi(g.titleKey) + '</h4>' + rows + '</div>';
     }).join("");
     return '<section class="dc-tool-card owner-labels-card" id="owner-labels-card">' +
@@ -1399,6 +1414,440 @@
       cancelLabel: biText("se.cancel"),
       onConfirm: resetSheetAll
     });
+  }
+
+  /* ═══════════════════════════════════════════════════════════════
+     OWNER CUSTOM TABLE BUILDER (#12927 / #12932, sw v16)
+     Strictly Owner-only (Master PIN): Public and regular Editor PIN users
+     never get a builder control — they only see the clean tables the Owner
+     created. Storage (all synced: BACKUP_PREFIXES → Firebase live sync +
+     backup export/import + 🔄 refresh + pre-print pull):
+       custom_tbl:global:<tid>          전체 공통 (every item)
+       custom_tbl:item:<itemId>:<tid>   이 품목만 (this item only)
+     Each value: { id, title, loc:"p1"|"p2"|"detail", rows:1–12, cols:1–6,
+                   header:boolean, hcolor:"#rrggbb"|"", cells:[...], updatedAt }
+     Every custom text is escaped with esc() (zero XSS). ═══════════ */
+  var CTBL_PREFIX = "custom_tbl:";
+  var CTBL_LOCS = ["p1", "p2", "detail"];
+  var CTBL_MAX_ROWS = 12, CTBL_MAX_COLS = 6;
+  var CTBL_HCOLORS = ["#0e2c57", "#0e5c46", "#99ccff", "#fff176", "#ffd6a5", "#e0e7ff", "#ffffff"];
+  var CTBL_UI = null;
+
+  function ctblHex(v) { return (typeof v === "string" && SHEET_PATCH_HEX.test(v)) ? v.toLowerCase() : ""; }
+  function ctblTextColor(hex) {
+    var h = ctblHex(hex);
+    if (!h) return "";
+    var r = parseInt(h.slice(1, 3), 16), g = parseInt(h.slice(3, 5), 16), b = parseInt(h.slice(5, 7), 16);
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 140 ? "#ffffff" : "#111111";
+  }
+  function ctblSeqId() { return "t" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+  function ctblKeyOf(scope, itemId, tid) {
+    return scope === "global" ? (CTBL_PREFIX + "global:" + tid) : (CTBL_PREFIX + "item:" + Number(itemId) + ":" + tid);
+  }
+  function ctblParseKey(key) {
+    var k = String(key || "");
+    if (k.indexOf(CTBL_PREFIX) !== 0) return null;
+    var p = k.slice(CTBL_PREFIX.length).split(":");
+    if (p[0] === "global" && p[1]) return { scope: "global", itemId: null, tid: p.slice(1).join(":") };
+    if (p[0] === "item" && p[1] && p[2] && isFinite(Number(p[1]))) return { scope: "item", itemId: Number(p[1]), tid: p.slice(2).join(":") };
+    return null;
+  }
+  function ctblSanitize(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    var rows = Math.max(1, Math.min(CTBL_MAX_ROWS, parseInt(raw.rows, 10) || 1));
+    var cols = Math.max(1, Math.min(CTBL_MAX_COLS, parseInt(raw.cols, 10) || 1));
+    var src = Array.isArray(raw.cells) ? raw.cells : [];
+    var cells = [];
+    for (var i = 0; i < rows * cols; i++) cells.push(typeof src[i] === "string" ? src[i].slice(0, 200) : (src[i] == null ? "" : String(src[i]).slice(0, 200)));
+    return {
+      id: String(raw.id == null ? "" : raw.id).slice(0, 40),
+      title: String(raw.title == null ? "" : raw.title).trim().slice(0, 40),
+      loc: CTBL_LOCS.indexOf(raw.loc) >= 0 ? raw.loc : "p1",
+      rows: rows, cols: cols,
+      header: !!raw.header,
+      hcolor: ctblHex(raw.hcolor),
+      cells: cells,
+      updatedAt: String(raw.updatedAt || "")
+    };
+  }
+  function ctblLoadAll() {
+    var out = [];
+    lsKeysWithPrefix(CTBL_PREFIX).forEach(function (key) {
+      var parsed = ctblParseKey(key);
+      if (!parsed) return;
+      var t = ctblSanitize(lsGetJSON(key));
+      if (!t) return;
+      out.push({ key: key, scope: parsed.scope, itemId: parsed.itemId, tid: parsed.tid, tbl: t });
+    });
+    out.sort(function (a, b) {
+      if (a.scope !== b.scope) return a.scope === "global" ? -1 : 1;
+      var ka = String(a.tbl.updatedAt || a.tid), kb = String(b.tbl.updatedAt || b.tid);
+      if (ka !== kb) return ka < kb ? -1 : 1;
+      return String(a.key) < String(b.key) ? -1 : (String(a.key) > String(b.key) ? 1 : 0);
+    });
+    return out;
+  }
+  function ctblTablesFor(itemId, loc) {
+    return ctblLoadAll().filter(function (r) {
+      return r.tbl.loc === loc && (r.scope === "global" || (itemId != null && Number(r.itemId) === Number(itemId)));
+    });
+  }
+  function ctblTableHtml(t, key) {
+    var rows = t.rows, cols = t.cols, cells = t.cells || [];
+    var h = '<table class="ctbl-table"' + (key ? ' data-ctbl-key="' + attr(key) + '"' : '') + '><tbody>';
+    for (var r = 0; r < rows; r++) {
+      var isHead = !!t.header && r === 0;
+      var st = isHead && t.hcolor ? ' style="background:' + attr(t.hcolor) + ';color:' + attr(ctblTextColor(t.hcolor)) + '"' : "";
+      h += '<tr' + (isHead ? ' class="ctbl-head-row"' : '') + '>';
+      for (var c = 0; c < cols; c++) {
+        var txt = String(cells[r * cols + c] == null ? "" : cells[r * cols + c]);
+        var tag = isHead ? "th" : "td";
+        h += '<' + tag + st + '>' + esc(txt).replace(/\n/g, "<br>") + '</' + tag + '>';
+      }
+      h += '</tr>';
+    }
+    return h + '</tbody></table>';
+  }
+  function ctblRenderHtml(tables, loc) {
+    if (!tables || !tables.length) return "";
+    var h = '<div class="ctbl-stack ctbl-' + attr(loc) + '" data-ctbl-loc="' + attr(loc) + '">';
+    tables.forEach(function (r) {
+      var t = r.tbl;
+      h += '<div class="ctbl-box"' + (r.key ? ' data-ctbl-key="' + attr(r.key) + '"' : '') + '>' +
+        (t.title ? '<div class="ctbl-title">' + esc(t.title) + '</div>' : '') +
+        ctblTableHtml(t, r.key) + '</div>';
+    });
+    return h + '</div>';
+  }
+  /* Scale the base sheet + its custom tables together so the whole A4 canvas
+     (1122×794) still fits on ONE page. With zero custom tables nothing is
+     wrapped / scaled — the P1/P2 sheets stay byte-for-byte as before. */
+  function applyCtblFit(root) {
+    var scope = (root && root.querySelectorAll) ? root : document;
+    var nodes = (scope.querySelectorAll) ? scope.querySelectorAll("[data-ctbl-fit]") : [];
+    for (var i = 0; i < nodes.length; i++) {
+      var fit = nodes[i];
+      var loc = fit.getAttribute("data-ctbl-fit");
+      var stack = fit.querySelector ? fit.querySelector(".ctbl-stack") : null;
+      if (!stack) { fit.style.transform = ""; fit.style.left = ""; continue; }
+      var base = loc === "p1" ? 765.53 : 734.35;
+      var total = base + (stack.offsetHeight || 0) + 2;
+      var s = Math.max(0.45, Math.min(1, A4_CANVAS_H / Math.max(1, total)));
+      s = Math.round(s * 10000) / 10000;
+      fit.style.transform = "scale(" + s + ")";
+      fit.style.left = ((A4_CANVAS_W * (1 - s)) / 2).toFixed(2) + "px";
+    }
+  }
+  function ctblPillHtml(loc, itemId) {
+    if (!authIsOwner()) return "";
+    return '<button type="button" class="btn btn-ghost ctbl-pill no-print" data-action="ctbl-open" data-ctbl-loc="' + attr(loc || "p1") + '"' + (itemId != null ? ' data-ctbl-item="' + attr(itemId) + '"' : "") + ' aria-label="' + attr(biText("tbl.new")) + '" title="' + attr(biText("tbl.new")) + '"><span class="cp-ico" aria-hidden="true">＋</span><span class="cp-txt">' + bi("tbl.newShort") + '</span></button>';
+  }
+  function renderOwnerCtblHtml() {
+    if (!authIsOwner()) return "";
+    var all = ctblLoadAll();
+    var listHtml = all.length ? ('<ul class="ctbl-list-ul">' + all.map(function (r) {
+      var t = r.tbl;
+      var locKey = t.loc === "p1" ? "tbl.locP1" : t.loc === "p2" ? "tbl.locP2" : "tbl.locDetail";
+      var it = r.scope === "item" ? ITEM_BY_ID.get(Number(r.itemId)) : null;
+      var scopeTxt = biText(r.scope === "global" ? "tbl.scopeGlobal" : "tbl.scopeItem") + (r.scope === "item" ? " · " + (it ? it.code : ("#" + r.itemId)) : "");
+      return '<li class="ctbl-li" data-ctbl-row="' + attr(r.key) + '">' +
+        '<div class="ctbl-li-main"><span class="ctbl-li-title">' + esc(t.title || "—") + '</span>' +
+        '<span class="ctbl-li-meta">' + esc(biText(locKey)) + ' · ' + esc(scopeTxt) + ' · ' + t.rows + '×' + t.cols + '</span></div>' +
+        '<button type="button" class="btn btn-ghost btn-sm ctbl-li-btn" data-action="ctbl-edit" data-ctbl-key="' + attr(r.key) + '">' + biText("tbl.edit") + '</button>' +
+        '<button type="button" class="btn btn-danger btn-sm ctbl-li-btn" data-action="ctbl-del-ask" data-ctbl-key="' + attr(r.key) + '">' + biText("tbl.del") + '</button>' +
+      '</li>';
+    }).join("") + '</ul>') : ('<p class="ctbl-empty">' + bi("tbl.empty") + '</p>');
+    return '<section class="dc-tool-card owner-ctbl-card" id="owner-ctbl-card">' +
+      '<div class="owner-log-head"><div class="dc-tool-main"><h3>🧩 ' + bi("tbl.title") + '</h3><p>' + bi("tbl.desc") + '</p></div>' +
+      '<button type="button" class="btn btn-gold dc-tool-btn" data-action="ctbl-open" data-ctbl-loc="p1">＋ ' + bi("tbl.new") + '</button></div>' +
+      '<div id="owner-ctbl-list" class="ctbl-list">' + listHtml + '</div>' +
+    '</section>';
+  }
+  function ctblItemLogInfo(itemId) {
+    var it = ITEM_BY_ID.get(Number(itemId));
+    return { code: it ? it.code : "", name: it ? clean(it.name) : "" };
+  }
+  function ctblItemOptionsHtml(selId) {
+    var out = '<option value="">—</option>';
+    ITEMS.forEach(function (i) {
+      out += '<option value="' + i.id + '"' + (Number(selId) === i.id ? " selected" : "") + '>' + esc(i.code + (clean(i.name) ? " · " + clean(i.name) : "")) + '</option>';
+    });
+    return out;
+  }
+  function ctblNumOptionsHtml(max, cur) {
+    var out = "";
+    for (var n = 1; n <= max; n++) out += '<option value="' + n + '"' + (Number(cur) === n ? " selected" : "") + '>' + n + '</option>';
+    return out;
+  }
+  function ctblResizeDraft(d, rows, cols) {
+    rows = Math.max(1, Math.min(CTBL_MAX_ROWS, Number(rows) || 1));
+    cols = Math.max(1, Math.min(CTBL_MAX_COLS, Number(cols) || 1));
+    var next = [];
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        var old = (r < d.rows && c < d.cols) ? d.cells[r * d.cols + c] : "";
+        next.push(old == null ? "" : old);
+      }
+    }
+    d.rows = rows; d.cols = cols; d.cells = next;
+  }
+  function ctblCloseModal() {
+    CTBL_UI = null;
+    var root = $("#modal-root");
+    if (root) root.innerHTML = "";
+    updateTopMask();
+  }
+  function openCtblNew(opts) {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    opts = opts || {};
+    var itemId = opts.itemId != null ? Number(opts.itemId) : null;
+    if (!(itemId > 0) || !ITEM_BY_ID.get(itemId)) itemId = null;
+    var loc = CTBL_LOCS.indexOf(opts.loc) >= 0 ? opts.loc : "p1";
+    var rows = 2, cols = 2, cells = [];
+    for (var i = 0; i < rows * cols; i++) cells.push("");
+    CTBL_UI = {
+      mode: "edit", editingKey: null, editingTid: null,
+      ctx: { itemId: itemId, loc: loc },
+      draft: { id: "", title: "", loc: loc, scope: itemId ? "item" : "global", itemId: itemId, rows: rows, cols: cols, header: true, hcolor: "#0e2c57", cells: cells },
+      err: ""
+    };
+    renderCtblModal();
+  }
+  function openCtblEdit(key) {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var parsed = ctblParseKey(key);
+    var t = ctblSanitize(lsGetJSON(key));
+    if (!parsed || !t) { toast(biText("tbl.empty")); return; }
+    var ctx = (CTBL_UI && CTBL_UI.ctx) ? CTBL_UI.ctx : { itemId: null, loc: t.loc };
+    CTBL_UI = {
+      mode: "edit", editingKey: key, editingTid: parsed.tid, ctx: ctx,
+      draft: {
+        id: t.id, title: t.title, loc: t.loc, scope: parsed.scope,
+        itemId: parsed.scope === "item" ? parsed.itemId : (ctx.itemId || null),
+        rows: t.rows, cols: t.cols, header: t.header, hcolor: t.hcolor || "#0e2c57", cells: t.cells.slice()
+      },
+      err: ""
+    };
+    renderCtblModal();
+  }
+  function openCtblList(opts) {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    opts = opts || {};
+    var itemId = opts.itemId != null ? Number(opts.itemId) : null;
+    if (!(itemId > 0)) itemId = null;
+    CTBL_UI = { mode: "list", ctx: { itemId: itemId, loc: CTBL_LOCS.indexOf(opts.loc) >= 0 ? opts.loc : "p1" }, err: "" };
+    renderCtblModal();
+  }
+  function ctblPreviewHtml() {
+    if (!CTBL_UI || CTBL_UI.mode !== "edit") return "";
+    return ctblRenderHtml([{ key: "", tbl: CTBL_UI.draft }], "preview");
+  }
+  function ctblRefreshPreview() {
+    var p = $("#ctbl-preview");
+    if (p) p.innerHTML = ctblPreviewHtml();
+  }
+  function ctblModalListHtml() {
+    var all = ctblLoadAll();
+    if (!all.length) return '<p class="ctbl-empty">' + bi("tbl.empty") + '</p>';
+    return '<ul class="ctbl-list-ul">' + all.map(function (r) {
+      var t = r.tbl;
+      var locKey = t.loc === "p1" ? "tbl.locP1" : t.loc === "p2" ? "tbl.locP2" : "tbl.locDetail";
+      var it = r.scope === "item" ? ITEM_BY_ID.get(Number(r.itemId)) : null;
+      var scopeTxt = biText(r.scope === "global" ? "tbl.scopeGlobal" : "tbl.scopeItem") + (r.scope === "item" ? " · " + (it ? it.code : ("#" + r.itemId)) : "");
+      return '<li class="ctbl-li" data-ctbl-row="' + attr(r.key) + '">' +
+        '<div class="ctbl-li-main"><span class="ctbl-li-title">' + esc(t.title || "—") + '</span>' +
+        '<span class="ctbl-li-meta">' + esc(biText(locKey)) + ' · ' + esc(scopeTxt) + ' · ' + t.rows + '×' + t.cols + '</span></div>' +
+        '<button type="button" class="btn btn-ghost btn-sm ctbl-li-btn" data-action="ctbl-edit" data-ctbl-key="' + attr(r.key) + '">' + biText("tbl.edit") + '</button>' +
+        '<button type="button" class="btn btn-danger btn-sm ctbl-li-btn" data-action="ctbl-del-ask" data-ctbl-key="' + attr(r.key) + '">' + biText("tbl.del") + '</button>' +
+      '</li>';
+    }).join("") + '</ul>';
+  }
+  function bindCtblModalCommon() {
+    var bd = $("#ctbl-backdrop");
+    if (bd && bd.addEventListener) bd.addEventListener("click", function (e) { if (e.target && e.target.id === "ctbl-backdrop") ctblCloseModal(); });
+    var x = $("#ctbl-close");
+    if (x && x.addEventListener) x.addEventListener("click", ctblCloseModal);
+    updateTopMask();
+  }
+  function renderCtblModal() {
+    var root = $("#modal-root");
+    if (!root || !CTBL_UI) return;
+    if (CTBL_UI.mode === "list") {
+      root.innerHTML = '<div class="modal-backdrop ctbl-backdrop" id="ctbl-backdrop"><div class="ctbl-modal ctbl-modal-list" role="dialog" aria-modal="true" aria-labelledby="ctbl-modal-title">' +
+        '<div class="ctbl-head"><h3 id="ctbl-modal-title">🧩 ' + bi("tbl.title") + '</h3><button type="button" class="ctbl-x" id="ctbl-close" aria-label="' + attr(biText("se.close")) + '">✕</button></div>' +
+        '<div class="ctbl-body"><p class="ctbl-desc">' + bi("tbl.desc") + '</p><div id="ctbl-list-box" class="ctbl-list">' + ctblModalListHtml() + '</div></div>' +
+        '<div class="ctbl-actions"><button type="button" class="btn btn-gold" id="ctbl-new-btn">＋ ' + bi("tbl.new") + '</button></div></div></div>';
+      bindCtblModalCommon();
+      var nb = $("#ctbl-new-btn");
+      if (nb && nb.addEventListener) nb.addEventListener("click", function () { var ctx = CTBL_UI ? CTBL_UI.ctx : {}; openCtblNew(ctx); });
+      return;
+    }
+    var d = CTBL_UI.draft;
+    var editing = !!CTBL_UI.editingKey;
+    var titleHtml = editing ? ("✏️ " + bi("tbl.editing")) : ("＋ " + bi("tbl.new"));
+    var locOpts = CTBL_LOCS.map(function (v) {
+      var key = v === "p1" ? "tbl.locP1" : v === "p2" ? "tbl.locP2" : "tbl.locDetail";
+      return '<option value="' + v + '"' + (d.loc === v ? " selected" : "") + '>' + esc(biText(key)) + '</option>';
+    }).join("");
+    var scopeOpts = '<option value="item"' + (d.scope === "item" ? " selected" : "") + '>' + esc(biText("tbl.scopeItem")) + '</option>' +
+      '<option value="global"' + (d.scope === "global" ? " selected" : "") + '>' + esc(biText("tbl.scopeGlobal")) + '</option>';
+    var sw = CTBL_HCOLORS.map(function (c) {
+      return '<button type="button" class="se-sw' + (String(d.hcolor).toLowerCase() === c ? " is-on" : "") + '" data-ctbl-hcolor="' + c + '" style="background:' + c + '" aria-label="' + c + '" aria-pressed="' + (String(d.hcolor).toLowerCase() === c ? "true" : "false") + '"></button>';
+    }).join("");
+    var cellsHtml = "";
+    for (var r = 0; r < d.rows; r++) {
+      for (var c = 0; c < d.cols; c++) {
+        var v = d.cells[r * d.cols + c] == null ? "" : d.cells[r * d.cols + c];
+        cellsHtml += '<input class="input ctbl-cell" type="text" maxlength="200" autocomplete="off" spellcheck="false" data-ctbl-cell="' + r + ':' + c + '" aria-label="' + attr(biText("tbl.cellAria", { r: r + 1, c: c + 1 })) + '" value="' + attr(v) + '">';
+      }
+    }
+    root.innerHTML = '<div class="modal-backdrop ctbl-backdrop" id="ctbl-backdrop"><div class="ctbl-modal" role="dialog" aria-modal="true" aria-labelledby="ctbl-modal-title">' +
+      '<div class="ctbl-head"><h3 id="ctbl-modal-title">' + titleHtml + '</h3><button type="button" class="ctbl-x" id="ctbl-close" aria-label="' + attr(biText("se.close")) + '">✕</button></div>' +
+      '<div class="ctbl-body">' +
+        '<label class="ctbl-f"><span class="ctbl-l">' + bi("tbl.titleLabel") + '</span><input id="ctbl-title" class="input ctbl-in" type="text" maxlength="40" autocomplete="off" spellcheck="false" placeholder="' + attr(biText("tbl.titlePh")) + '" value="' + attr(d.title) + '"></label>' +
+        '<div class="ctbl-f2">' +
+          '<label class="ctbl-f"><span class="ctbl-l">' + bi("tbl.loc") + '</span><select id="ctbl-loc" class="ctbl-sel">' + locOpts + '</select></label>' +
+          '<label class="ctbl-f"><span class="ctbl-l">' + bi("tbl.scope") + '</span><select id="ctbl-scope" class="ctbl-sel">' + scopeOpts + '</select></label>' +
+        '</div>' +
+        (d.scope === "item" ? '<label class="ctbl-f" id="ctbl-item-wrap"><span class="ctbl-l">' + bi("tbl.item") + '</span><select id="ctbl-item" class="ctbl-sel">' + ctblItemOptionsHtml(d.itemId) + '</select></label>' : '') +
+        '<div class="ctbl-f2">' +
+          '<label class="ctbl-f"><span class="ctbl-l">' + bi("tbl.rows") + '</span><select id="ctbl-rows" class="ctbl-sel">' + ctblNumOptionsHtml(CTBL_MAX_ROWS, d.rows) + '</select></label>' +
+          '<label class="ctbl-f"><span class="ctbl-l">' + bi("tbl.cols") + '</span><select id="ctbl-cols" class="ctbl-sel">' + ctblNumOptionsHtml(CTBL_MAX_COLS, d.cols) + '</select></label>' +
+        '</div>' +
+        '<label class="ctbl-check"><input type="checkbox" id="ctbl-header"' + (d.header ? " checked" : "") + '><span>' + bi("tbl.headerOn") + '</span></label>' +
+        '<div class="ctbl-f"><span class="ctbl-l">' + bi("tbl.hcolor") + '</span><div class="sheet-ed-swatches">' + sw + '<input type="color" class="se-color-in" id="ctbl-hcolor-in" value="' + attr(/^#[0-9a-f]{6}$/.test(String(d.hcolor).toLowerCase()) ? d.hcolor : "#0e2c57") + '" aria-label="' + attr(biText("tbl.hcolor")) + '"></div></div>' +
+        '<p class="ctbl-l ctbl-l-block">' + bi("tbl.cells") + '</p>' +
+        '<div class="ctbl-grid-wrap"><div class="ctbl-grid" id="ctbl-grid" style="grid-template-columns:repeat(' + d.cols + ',minmax(0,1fr));min-width:' + (d.cols * 90) + 'px">' + cellsHtml + '</div></div>' +
+        '<p class="ctbl-l ctbl-l-block">' + bi("tbl.preview") + '</p>' +
+        '<div class="ctbl-preview" id="ctbl-preview">' + ctblPreviewHtml() + '</div>' +
+        '<p class="ctbl-err" id="ctbl-err" role="alert"' + (CTBL_UI.err ? "" : " hidden") + '>' + esc(CTBL_UI.err || "") + '</p>' +
+      '</div>' +
+      '<div class="ctbl-actions">' +
+        '<button type="button" class="btn btn-ghost ctbl-act-sm" id="ctbl-list-btn">▤ ' + bi("tbl.back") + '</button>' +
+        (editing ? '<button type="button" class="btn btn-ghost ctbl-act-sm" id="ctbl-reset">↺ ' + bi("tbl.reset") + '</button>' +
+          '<button type="button" class="btn btn-danger ctbl-act-sm" id="ctbl-del">' + bi("tbl.del") + '</button>' : '') +
+        '<span class="spacer"></span>' +
+        '<button type="button" class="btn btn-ghost ctbl-act-sm" id="ctbl-cancel">' + bi("se.cancel") + '</button>' +
+        '<button type="button" class="btn btn-gold ctbl-act-sm" id="ctbl-save">✓ ' + bi("tbl.save") + '</button>' +
+      '</div></div></div>';
+    bindCtblModalCommon();
+    var on = function (sel, ev, fn) { var el = $(sel); if (el && el.addEventListener) el.addEventListener(ev, fn); };
+    on("#ctbl-title", "input", function () { CTBL_UI.draft.title = String($("#ctbl-title").value || "").trim().slice(0, 40); });
+    on("#ctbl-loc", "change", function () { CTBL_UI.draft.loc = CTBL_LOCS.indexOf($("#ctbl-loc").value) >= 0 ? $("#ctbl-loc").value : "p1"; });
+    on("#ctbl-scope", "change", function () { CTBL_UI.draft.scope = $("#ctbl-scope").value === "global" ? "global" : "item"; CTBL_UI.err = ""; renderCtblModal(); });
+    on("#ctbl-item", "change", function () { CTBL_UI.draft.itemId = Number($("#ctbl-item").value) || null; CTBL_UI.err = ""; });
+    on("#ctbl-rows", "change", function () { ctblResizeDraft(CTBL_UI.draft, $("#ctbl-rows").value, CTBL_UI.draft.cols); renderCtblModal(); });
+    on("#ctbl-cols", "change", function () { ctblResizeDraft(CTBL_UI.draft, CTBL_UI.draft.rows, $("#ctbl-cols").value); renderCtblModal(); });
+    on("#ctbl-header", "change", function () { CTBL_UI.draft.header = !!$("#ctbl-header").checked; ctblRefreshPreview(); });
+    $$("[data-ctbl-cell]").forEach(function (inp) {
+      inp.addEventListener("input", function () {
+        var parts = String(inp.getAttribute("data-ctbl-cell") || "").split(":");
+        var r = Number(parts[0]), c = Number(parts[1]);
+        CTBL_UI.draft.cells[r * CTBL_UI.draft.cols + c] = String(inp.value == null ? "" : inp.value);
+        ctblRefreshPreview();
+      });
+    });
+    $$("[data-ctbl-hcolor]").forEach(function (b) {
+      b.addEventListener("click", function () { CTBL_UI.draft.hcolor = b.getAttribute("data-ctbl-hcolor") || "#0e2c57"; renderCtblModal(); });
+    });
+    on("#ctbl-hcolor-in", "change", function () { var h = ctblHex($("#ctbl-hcolor-in").value); if (h) { CTBL_UI.draft.hcolor = h; renderCtblModal(); } });
+    on("#ctbl-list-btn", "click", function () { var ctx = CTBL_UI ? CTBL_UI.ctx : {}; openCtblList(ctx); });
+    on("#ctbl-cancel", "click", ctblCloseModal);
+    on("#ctbl-save", "click", ctblSaveDraft);
+    if (editing) {
+      on("#ctbl-del", "click", function () { ctblAskDelete(CTBL_UI.editingKey); });
+      on("#ctbl-reset", "click", ctblAskReset);
+    }
+  }
+  function ctblSaveDraft() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return false; }
+    if (!CTBL_UI || CTBL_UI.mode !== "edit") return false;
+    var d = CTBL_UI.draft;
+    var ti = $("#ctbl-title");
+    if (ti) d.title = String(ti.value || "").trim().slice(0, 40);
+    $$("[data-ctbl-cell]").forEach(function (inp) {
+      var parts = String(inp.getAttribute("data-ctbl-cell") || "").split(":");
+      var r = Number(parts[0]), c = Number(parts[1]);
+      if (d.cells[r * d.cols + c] !== undefined) d.cells[r * d.cols + c] = String(inp.value == null ? "" : inp.value).slice(0, 200);
+    });
+    var anyCell = d.cells.some(function (x) { return String(x || "").trim() !== ""; });
+    if (!d.title && !anyCell) { CTBL_UI.err = biText("tbl.needCell"); renderCtblModal(); return false; }
+    if (d.scope === "item" && (!(Number(d.itemId) > 0) || !ITEM_BY_ID.get(Number(d.itemId)))) { CTBL_UI.err = biText("tbl.needItem"); renderCtblModal(); return false; }
+    var tid = CTBL_UI.editingTid || ctblSeqId();
+    var obj = ctblSanitize({ id: tid, title: d.title, loc: d.loc, rows: d.rows, cols: d.cols, header: d.header, hcolor: d.hcolor, cells: d.cells, updatedAt: new Date().toISOString() });
+    var key = ctblKeyOf(d.scope, d.itemId, tid);
+    if (CTBL_UI.editingKey && CTBL_UI.editingKey !== key) lsRemove(CTBL_UI.editingKey);
+    lsSetJSON(key, obj);
+    var info = d.scope === "item" ? ctblItemLogInfo(d.itemId) : {};
+    info.which = "ctbl|" + d.loc + "|" + d.scope;
+    try { recordAccessLog("edit_save", info); } catch (e) {}
+    ctblCloseModal();
+    rerenderAfterCtblChange();
+    toast(biText("tbl.saved"));
+    return true;
+  }
+  function rerenderAfterCtblChange() {
+    if (state.view === "dataCenter") {
+      if (state.dc.pane === "backup") renderDataCenter();
+      return;
+    }
+    var y = 0; try { y = window.pageYOffset || 0; } catch (e) {}
+    var zkind = ($("#std-zoom") && (state.view === "standard" || state.view === "checkSheet")) ? state.view : "";
+    var zval = state.stdZoom.overlay;
+    render();
+    if (zkind === "standard") { state.stdZoom.overlay = zval || 1; try { openStdZoom(); } catch (e2) {} }
+    else if (zkind === "checkSheet") { state.stdZoom.overlay = zval || 1; try { openChkZoom(); } catch (e3) {} }
+    try { if (window.scrollTo) window.scrollTo(0, y); } catch (e4) {}
+  }
+  function ctblDeleteKey(key) {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return false; }
+    var parsed = ctblParseKey(key);
+    if (!parsed) return false;
+    lsRemove(key);
+    var info = parsed.scope === "item" ? ctblItemLogInfo(parsed.itemId) : {};
+    info.which = "ctbl|del|" + parsed.scope;
+    try { recordAccessLog("edit_save", info); } catch (e) {}
+    var wasEditingDeleted = !!(CTBL_UI && CTBL_UI.mode === "edit" && CTBL_UI.editingKey === key);
+    if (wasEditingDeleted) ctblCloseModal();
+    else if (CTBL_UI && CTBL_UI.mode === "list") renderCtblModal();
+    rerenderAfterCtblChange();
+    toast(biText("tbl.deleted"));
+    return true;
+  }
+  function ctblAskDelete(key) {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var keepUI = CTBL_UI ? JSON.parse(JSON.stringify(CTBL_UI)) : null;
+    openModal({
+      titleHtml: bi("tbl.delTitle"),
+      bodyHtml: '<p>' + bi("tbl.delBody") + '</p>',
+      confirmLabel: biText("tbl.del"),
+      cancelLabel: biText("dc.importCancel"),
+      onConfirm: function () { ctblDeleteKey(key); }
+    });
+    var cancelBtn = $("#modal-cancel");
+    if (cancelBtn && cancelBtn.addEventListener) cancelBtn.addEventListener("click", function () { if (keepUI) { CTBL_UI = keepUI; renderCtblModal(); } });
+  }
+  function ctblResetDraft() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return false; }
+    if (!CTBL_UI || CTBL_UI.mode !== "edit") return false;
+    var d = CTBL_UI.draft;
+    d.cells = d.cells.map(function () { return ""; });
+    renderCtblModal();
+    toast(biText("tbl.resetDone"));
+    return true;
+  }
+  function ctblAskReset() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var keepUI = CTBL_UI ? JSON.parse(JSON.stringify(CTBL_UI)) : null;
+    openModal({
+      titleHtml: bi("tbl.resetTitle"),
+      bodyHtml: '<p>' + bi("tbl.resetBody") + '</p>',
+      confirmLabel: biText("tbl.reset"),
+      cancelLabel: biText("dc.importCancel"),
+      onConfirm: function () { ctblResetDraft(); }
+    });
+    var cancelBtn = $("#modal-cancel");
+    if (cancelBtn && cancelBtn.addEventListener) cancelBtn.addEventListener("click", function () { if (keepUI) { CTBL_UI = keepUI; renderCtblModal(); } });
   }
 
   /* ── runtime data ─────────────────────────────────────────────── */
@@ -2767,15 +3216,12 @@
     if (!ps.options.length) {
       return html + '<p class="mold-empty">' + bi("home.moldEmpty") + '</p>' + moldOkBtnHtml(false) + '</div>';
     }
-    var moldHints = ps.hints || {};
-    var anyMoldHint = ps.options.some(function (m) { return !!moldHints[m]; });
-    html += '<div class="mold-chips mold-chips-panel' + (anyMoldHint ? " has-hints" : "") + '" role="group" aria-label="' + attr(biText("home.moldGridAria")) + '">' +
+    /* #12998 (IMG_8214) — every mold-choice panel (including Aa0 / 55499-S2AA0)
+       now shows the SAME clean compact number-only chips as 2520431: no car-name
+       hint text inside the buttons and no wide .has-hints stretch. The mapping
+       (1 → id 28 DYNAMIC DEMPER, 2 → id 106 D/DAMPER) stays 100% intact. */
+    html += '<div class="mold-chips mold-chips-panel" role="group" aria-label="' + attr(biText("home.moldGridAria")) + '">' +
       ps.options.map(function (m) {
-        var hint = moldHints[m] ? String(moldHints[m]) : "";
-        if (hint) {
-          return '<button type="button" class="mold-chip mold-chip-hint" data-mold-pick="' + m + '" aria-pressed="' + (n === m ? "true" : "false") + '" aria-label="' + attr(biText("home.moldPickAria", { n: m }) + " " + hint) + '">' +
-            '<span class="mold-chip-num">' + m + '</span><span class="mold-chip-sub">' + esc(hint) + '</span></button>';
-        }
         return '<button type="button" class="mold-chip" data-mold-pick="' + m + '" aria-pressed="' + (n === m ? "true" : "false") + '" aria-label="' + attr(biText("home.moldPickAria", { n: m })) + '">' + m + '</button>';
       }).join("") + '</div>';
     if (hasMold && list.length > 1) {
@@ -2815,7 +3261,7 @@
     detail: { id: null, machine: 0, mold: null, note: "", query: "", showAllCols: true, fromChoices: false, psOpen: false },
     standard: { id: null, showOriginal: false, machine: 0 },
     stdZoom: { inline: 1, overlay: 1 },
-    dc: { pane: "items", side: "standard", query: "", visible: 60, savedMsg: "", logFilter: "all", labelsOpen: false, labelMsg: "", labelErr: false },
+    dc: { pane: "items", side: "standard", query: "", visible: 60, savedMsg: "", logFilter: "all", labelsOpen: false, labelMsg: "", labelErr: false, labelFold: null },
     editItem: { id: null, returnTo: "dataCenter", returnMachine: 0, returnMold: null, tab: "basic", draft: null, savedMsg: false },
     editStandard: { id: null, returnTo: "dataCenter" },
     checkSheet: { id: null, from: "detail" },
@@ -3156,6 +3602,10 @@
         '<label class="search-label" for="item-number">' + bi("home.searchLabel") + '</label>' +
         '<div class="search-wrap">' +
           '<input id="item-number" class="search-input" type="search" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" enterkeyhint="search" placeholder="' + attr(biText("home.searchPlaceholder")) + '" role="combobox" aria-expanded="false" aria-controls="suggestions" aria-label="' + attr(biText("home.searchAria")) + '" value="' + attr(h.query) + '">' +
+          /* #13010 (IMG_8215) — crisp circular ✕ clear button inside the right
+             edge of the Home search input: hidden while empty, clears the query
+             + resets the mold panel and keeps focus ready for the next code. */
+          '<button type="button" class="search-clear" id="search-clear" aria-label="' + attr(biText("dc.clearAria")) + '" title="' + attr(biText("dc.clearAria")) + '"' + (String(h.query || "").length ? "" : " hidden") + '><span aria-hidden="true">✕</span></button>' +
           '<div id="suggestions" class="suggestions" role="listbox" aria-label="' + attr(biText("home.suggestHead")) + '" hidden></div>' +
         '</div>' +
         '<div class="machine-head"><p>' + bi("home.machineHead") + ' <span class="gold">' + bi("home.machineRange") + '</span></p><span id="machine-chosen" class="machine-chosen" role="status"></span></div>' +
@@ -3175,11 +3625,12 @@
       '</main></div>';
 
     homeEls = {
-      shell: $("#home-shell"), form: $("#search-form"), input: $("#item-number"), sugg: $("#suggestions"),
+      shell: $("#home-shell"), form: $("#search-form"), input: $("#item-number"), clear: $("#search-clear"), sugg: $("#suggestions"),
       machineChosen: $("#machine-chosen"), moldPicker: $("#mold-picker"), stepHint: $("#step-hint"), error: $("#home-error"), results: $("#search-results")
     };
 
     homeEls.form.addEventListener("submit", function (e) { e.preventDefault(); submitHomeSearch(); });
+    if (homeEls.clear) homeEls.clear.addEventListener("click", function (e) { if (e && e.preventDefault) e.preventDefault(); clearHomeQuery(); });
     homeEls.input.addEventListener("input", function (e) {
       h.query = e.target.value;
       h.choices = null; h.notfound = null; h.partial = null; h.error = "";
@@ -3304,8 +3755,23 @@
     }
     homeEls.error.hidden = !h.error;
     homeEls.error.textContent = h.error || "";
+    /* #13010 — the ✕ clear button is visible only while the search box has text. */
+    if (homeEls.clear) homeEls.clear.hidden = !String(h.query || "").length;
     updateSuggestions();
     updateHomeResults();
+  }
+
+  /* #13010 (IMG_8215) — Home search ✕ clear: empties the box, resets the mold
+     panel / step-2 results, keeps the caret in the box for the next code. */
+  function clearHomeQuery() {
+    var h = state.home;
+    h.query = ""; h.mold = null; h.pickedItemId = null; h.needMachine = false;
+    h.choices = null; h.notfound = null; h.partial = null; h.error = "";
+    h.suggOpen = false; h.submitted = false; h.visible = 40;
+    if (homeEls && homeEls.input) homeEls.input.value = "";
+    if (homeEls && homeEls.input && homeEls.input.setAttribute) homeEls.input.setAttribute("aria-expanded", "false");
+    if (homeEls) updateHomeUI();
+    try { if (homeEls && homeEls.input && homeEls.input.focus) homeEls.input.focus(); } catch (e) {}
   }
 
   function liveValueBadge(item, machine) {
@@ -3830,7 +4296,7 @@
 
     var html = '<main class="page">' +
       '<div class="detail-top"><button type="button" class="btn-back" data-action="back-detail">← ' + bi(d.fromChoices ? "detail.backMold" : "detail.backNew") + '</button>' +
-      '<div class="detail-top-actions">' + refreshBtnHtml() + langPillHtml(true) + (authIsUnlocked() ? '<button type="button" class="btn btn-ghost" data-action="edit-item">✎ ' + bi("detail.edit") + '</button>' : '') + '</div></div>' +
+      '<div class="detail-top-actions">' + refreshBtnHtml() + langPillHtml(true) + ctblPillHtml("detail", d.id) + (authIsUnlocked() ? '<button type="button" class="btn btn-ghost" data-action="edit-item">✎ ' + bi("detail.edit") + '</button>' : '') + '</div></div>' +
       (d.note ? '<p class="other-file-note">' + esc(d.note) + '</p>' : '') +
       '<section class="detail-card"><div class="detail-hero">' +
         '<div class="detail-head-row"><div class="detail-head-main"><div class="badge-row">' +
@@ -3863,6 +4329,9 @@
         ((item.note || item.extraFields.length) ? '<div class="note-box"><h3>' + bi("detail.noteTitle") + '</h3>' +
           (item.note ? '<p class="note-text">' + esc(item.note) + '</p>' : '') +
           (item.extraFields.length ? '<dl class="extra-dl">' + item.extraFields.map(function (f) { return '<div><dt>' + esc(f.label || "—") + '</dt><dd>' + esc(f.value || "—") + '</dd></div>'; }).join("") + '</dl>' : '') + '</div>' : '') +
+        /* sw v16 (#12927/#12932) — Owner custom Detail table(s) (read-only for
+           everyone; cleanly empty when none exist). */
+        ctblRenderHtml(ctblTablesFor(item.id, "detail"), "detail") +
         /* #10400 — never render .xls/.xlsx source-file / sheet-name captions in the UI; the
            original source stays untouched inside data/seed.js for traceability only. */
         '<p class="source-foot">' + (item.isUserAdded ? bi("detail.userAddedItem") + ' · ' : '') +
@@ -4097,7 +4566,7 @@
         '<div class="p1-photo-label">' + vstack(label, null, ckey) + '</div>' +
         '<div class="p1-photo-area">' + content + '</div></div>';
     };
-    var h = '<div class="std-sheet p1-sheet"><div class="p1-frame">';
+    var h = '<div class="p1-frame">';
 
     /* ── Header: ST logo · 성형조건표 · 결재 / 배포본 ── */
     h += '<div class="p1-head">' +
@@ -4217,8 +4686,14 @@
     if (uiLang !== "ko") {
       h += '<span class="p1-sr-only">' + esc(L("sl.important")) + ' ' + esc(L("sl.safety")) + '</span>';
     }
-    h += '</div></div>';
-    return h;
+    h += '</div>';
+    /* sw v16 (#12927/#12932) — Owner custom P1 table(s). When none exist the
+       returned HTML is byte-for-byte the same P1 sheet as before. */
+    var ctblP1 = ctblRenderHtml(ctblTablesFor(item.id, "p1"), "p1");
+    if (ctblP1) {
+      return '<div class="std-sheet p1-sheet has-ctbl"><div class="p1-fit" data-ctbl-fit="p1">' + h + ctblP1 + '</div></div>';
+    }
+    return '<div class="std-sheet p1-sheet">' + h + '</div>';
   }
 
   var PRINTER_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8V3.5A1.5 1.5 0 0 1 8.5 2h7A1.5 1.5 0 0 1 17 3.5V8"/><path d="M5 8h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-2"/><path d="M3 10a2 2 0 0 1 2-2"/><path d="M3 10v6a2 2 0 0 0 2 2h2"/><path d="M7 14h10v7a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1Z"/><path d="M9.5 17.5h5"/><circle cx="17.8" cy="11.5" r="0.6" fill="#ffffff" stroke="none"/></svg>';
@@ -4498,6 +4973,9 @@
     var fitEl = $("#a4-sheet-" + scope);
     var stageEl = $("#a4-stage-" + scope);
     if (!scrollEl || !fitEl || !stageEl) return;
+    /* sw v16 — scale the base sheet + its custom tables together (no-op when
+       the sheet has no custom table). */
+    try { applyCtblFit(scrollEl); } catch (eCt) {}
     var vw = Number(scrollEl.clientWidth) || 0;
     var vh = Number(scrollEl.clientHeight) || 0;
     var fitS = 0;
@@ -4653,6 +5131,7 @@
           '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
         '<div class="std-actions no-print">' +
           refreshBtnHtml() +
+          ctblPillHtml("p1", st.id) +
           sheetEditToggleHtml("p1") +
           (ctx.is2520431 ? '<button type="button" class="btn btn-ghost" id="std-orig-btn" data-action="std-toggle-original" aria-label="' + attr(biText(st.showOriginal ? "std.showFormAria" : "std.originalPhotoAria")) + '">' + esc(biText(st.showOriginal ? "std.showForm" : "std.originalPhoto")) + '</button>' : '') +
           '<button type="button" class="btn btn-ghost" data-action="std-zoom" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
@@ -5180,7 +5659,7 @@
       var logCardHtml = authIsOwner() ? renderOwnerLogCardHtml() : "";
       var ownerTailHtml = "";
       if (authIsOwner()) {
-        ownerTailHtml = renderOwnerLabelsHtml() + renderOwnerSettingsHtml() +
+        ownerTailHtml = renderOwnerLabelsHtml() + renderOwnerCtblHtml() + renderOwnerSettingsHtml() +
           '<div class="dc-tool-card dc-tool-danger"><div class="dc-tool-main"><h3>' + bi("dc.resetAll") + '</h3><p>' + bi("dc.resetAllDesc") + '</p></div>' +
           '<button type="button" class="btn btn-danger dc-tool-btn" data-action="reset-all-edits">' + bi("dc.resetAll") + '</button></div>';
       }
@@ -5228,6 +5707,13 @@
           labelRowSync(t);
         }
       });
+      lblEditor.addEventListener("toggle", function (e) {
+        var t = e && e.target;
+        if (t && t.classList && t.classList.contains("lbl-fold")) {
+          state.dc.labelFold = state.dc.labelFold || {};
+          state.dc.labelFold[t.getAttribute("data-lbl-group")] = !!t.open;
+        }
+      }, true);
     }
     /* #11763 — Enter in the owner PIN / device-name boxes runs its own button */
     bindEnterKey($("#owner-edit-pin"), function () { handlePinChange("edit"); });
@@ -5305,7 +5791,7 @@
   }
 
   /* ── backup export / import ───────────────────────────────────── */
-  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:", "label_patch:", "sheet_patch:"];
+  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:", "label_patch:", "sheet_patch:", "custom_tbl:"];
 
   function exportBackup() {
     if (!authIsUnlocked()) { openDataCenter(); return; }
@@ -7125,6 +7611,12 @@
       '</tbody></table></div>';
     h += p2Leaf("p2:footer", '<div class="p2-footer">신성산업㈜</div>');
     h += '</div>';
+    /* sw v16 (#12927/#12932) — Owner custom P2 table(s). With none saved the
+       returned HTML is byte-for-byte the same 체크시트 as before. */
+    var ctblP2 = ctblRenderHtml(ctblTablesFor(check.id, "p2"), "p2");
+    if (ctblP2) {
+      return '<div class="p2-fit" data-ctbl-fit="p2">' + h + ctblP2 + '</div>';
+    }
     return h;
   }
 
@@ -7160,7 +7652,7 @@
     stage.style.height = (A4_CANVAS_H * s).toFixed(2) + "px";
   }
   function fitCheckSheets() {
-    $$(".chk-scroll").forEach(function (frame) { applyChkScale(frame); });
+    $$(".chk-scroll").forEach(function (frame) { try { applyCtblFit(frame); } catch (eCt) {} applyChkScale(frame); });
   }
   function setChkZoom(v) {
     var n = Number(v);
@@ -7188,6 +7680,7 @@
           '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
         '<div class="std-actions no-print">' +
           refreshBtnHtml() +
+          ctblPillHtml("p2", st.id) +
           sheetEditToggleHtml("p2") +
           '<button type="button" class="btn btn-ghost" data-action="chk-zoom-view" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
           '<button type="button" class="std-print-btn std-print-btn-p2" data-action="std-print" aria-label="' + attr(biText("std.printP2")) + '" title="' + attr(K("std.printP2")) + '"><span class="printer-tile">' + PRINTER_ICON_SVG + '</span><span class="txt">' + bi("std.printP2") + '</span></button>' +
@@ -7837,6 +8330,13 @@
         });
         break;
       case "label-field-reset": resetOneLabel(actionEl.getAttribute("data-label-key") || ""); break;
+      /* sw v16 — Owner-only Custom Table Builder (#12927/#12932) */
+      case "ctbl-open":
+        if (!authIsOwner()) { toast(biText("auth.ownerOnly")); break; }
+        openCtblNew({ loc: actionEl.getAttribute("data-ctbl-loc") || "p1", itemId: actionEl.getAttribute("data-ctbl-item") });
+        break;
+      case "ctbl-edit": openCtblEdit(actionEl.getAttribute("data-ctbl-key") || ""); break;
+      case "ctbl-del-ask": ctblAskDelete(actionEl.getAttribute("data-ctbl-key") || ""); break;
       case "back-detail": backFromDetail(); break;
       case "home": goHome(); break;
       case "edit-item": openItemEditor(state.detail.id, "detail"); break;
@@ -8583,6 +9083,26 @@
     saveLabelEdits: saveLabelEdits,
     resetAllLabels: resetAllLabels,
     resetOneLabel: resetOneLabel,
+    /* v16 (#12927/#12932) — Owner Custom Table Builder (custom_tbl:*) hooks */
+    ctblLoadAll: ctblLoadAll,
+    ctblTablesFor: ctblTablesFor,
+    ctblKeyOf: ctblKeyOf,
+    ctblParseKey: ctblParseKey,
+    ctblSanitize: ctblSanitize,
+    ctblRenderHtml: ctblRenderHtml,
+    ctblPillHtml: ctblPillHtml,
+    ctblItemOptionsHtml: ctblItemOptionsHtml,
+    applyCtblFit: applyCtblFit,
+    openCtblNew: openCtblNew,
+    openCtblEdit: openCtblEdit,
+    openCtblList: openCtblList,
+    ctblSaveDraft: ctblSaveDraft,
+    ctblDeleteKey: ctblDeleteKey,
+    ctblAskDelete: ctblAskDelete,
+    ctblResetDraft: ctblResetDraft,
+    ctblCloseModal: ctblCloseModal,
+    renderCtblModal: renderCtblModal,
+    ctblState: function () { return CTBL_UI ? JSON.parse(JSON.stringify(CTBL_UI)) : null; },
     effectiveCheckModel: effectiveCheckModel,
     checkEffective: checkEffective,
     saveItemEditorDraft: saveItemEditorDraft,
