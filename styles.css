@@ -2311,12 +2311,12 @@ html.intro-reveal #app { opacity: 1; transform: scale(1); transition: opacity .5
 .intro-art { width: 100%; height: 100%; object-fit: contain; image-rendering: auto; display: block; background: transparent; pointer-events: none; -webkit-user-drag: none; -webkit-touch-callout: none; }
 /* #12302 — taps on the intro picture always land on #intro-splash itself (tap-anywhere sound) */
 #intro-splash #intro-art, #intro-splash .intro-art { pointer-events: none; }
-/* #10133 — 2026-12-25: startup sound pill beside the Skip pill (bottom-right, one flex row) */
-.intro-actions { position: absolute; right: max(14px, env(safe-area-inset-right)); bottom: max(18px, calc(env(safe-area-inset-bottom) + 14px)); display: flex; align-items: center; gap: 8px; z-index: 1; }
-.intro-skip, .intro-sound { min-height: 44px; padding: 8px 16px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .3); background: rgba(5, 10, 20, .55); color: #fff; font-size: 13px; font-weight: 700; line-height: 1.2; white-space: nowrap; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+/* #12433 (IMG_8197) — icon-only circular splash buttons (🔊/🔇 sound · ✕ skip),
+   zero visible text; aria-label + title carry the translated names. */
+.intro-actions { position: absolute; right: max(14px, env(safe-area-inset-right)); bottom: max(18px, calc(env(safe-area-inset-bottom) + 14px)); display: flex; align-items: center; gap: 10px; z-index: 1; }
+.intro-skip, .intro-sound { width: 46px; height: 46px; min-width: 46px; min-height: 46px; padding: 0; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .3); background: rgba(5, 10, 20, .55); color: #fff; font-size: 18px; font-weight: 700; line-height: 1; display: inline-flex; align-items: center; justify-content: center; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .intro-skip:active, .intro-sound:active { background: rgba(255, 255, 255, .16); }
-.intro-sound { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; }
-.intro-sound-ico { font-size: 15px; line-height: 1; }
+.intro-sound-ico, .intro-skip-ico { display: block; font-size: 19px; line-height: 1; }
 .intro-sound.is-on { border-color: rgba(255, 255, 255, .5); }
 .intro-sound.is-blocked { border-color: rgba(255, 255, 255, .7); animation: intro-sound-pulse 1.5s ease-out infinite; }
 @keyframes intro-sound-pulse { 0% { box-shadow: 0 0 0 0 rgba(255, 255, 255, .5); } 70% { box-shadow: 0 0 0 12px rgba(255, 255, 255, 0); } 100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0); } }
@@ -2618,3 +2618,81 @@ html.intro-reveal #app { opacity: 1; transform: scale(1); transition: opacity .5
   .zoom-top-slim .zoom-print-btn { font-size: 12px; padding-right: 9px; }
   .a4-ym-badge { font-size: 10.5px; padding: 0 8px; }
 }
+
+/* ══════════════════════════════════════════════════════════════════
+   v12 (#12395/#12403/#12433/#12445) — Owner sheet cell editor, icon-only
+   intro buttons, dark Home overscroll background.
+   ══════════════════════════════════════════════════════════════════ */
+
+/* #12445 (IMG_8198 / IMG_8199) — iPhone Safari rubber-band overscroll on the
+   dark-navy Home exposed the light #eef3ee page background. `home-dark-bg`
+   is set on <html> only while the dark Home hero is on screen, so html/body
+   share the dark navy edges (#0c203f top → #07162b bottom) and the browser
+   theme-color follows the active screen. Light pages keep #eef3ee. */
+html.home-dark-bg {
+  background-color: #0c203f;
+  background-image: linear-gradient(180deg, #0c203f 0%, #092526 55%, #07162b 100%);
+  background-attachment: fixed;
+  background-repeat: no-repeat;
+  background-size: 100% 100%;
+  overscroll-behavior-y: none;
+}
+html.home-dark-bg body { background: transparent; }
+
+/* Owner-only ✏️ 편집 pill on the 성형조건표 (P1) / 체크시트 (P2) toolbar */
+.sheet-edit-toggle { min-height: 40px; padding: 6px 12px; border-radius: 999px; gap: 5px; font-size: 13px; font-weight: 800; white-space: nowrap; }
+.sheet-edit-toggle .se-ico { font-size: 15px; line-height: 1; }
+.sheet-edit-toggle.is-on { background: var(--gold); border-color: var(--gold); color: var(--on-accent); }
+@media (max-width: 420px) {
+  .sheet-edit-toggle { min-height: 36px; padding: 5px 10px; font-size: 12px; }
+  .sheet-edit-toggle .se-ico { font-size: 13px; }
+}
+@media print { .sheet-edit-toggle, .sheet-edit-toggle * { display: none !important; } }
+
+/* 편집 모드 ON — subtle dashed highlight on every editable cell / label */
+html.sheet-edit-on [data-cell-key] { cursor: pointer; outline: 1px dashed rgba(201, 162, 39, .95); outline-offset: -1px; border-radius: 1px; }
+html.sheet-edit-on [data-cell-key]:hover { outline: 2px solid #c9a227; }
+html.sheet-edit-on [data-cell-key]:active { outline: 2px solid #0e5c46; }
+@media print {
+  html.sheet-edit-on [data-cell-key], [data-cell-key] { outline: none !important; box-shadow: none !important; }
+}
+
+/* Bottom-sheet cell editor (mobile) / centered card (≥640px) */
+.sheet-ed-backdrop { align-items: flex-end; padding: 0; }
+.sheet-ed {
+  width: 100%; max-width: 520px; max-height: 88vh; max-height: 88dvh; overflow-y: auto;
+  -webkit-overflow-scrolling: touch; box-sizing: border-box;
+  background: var(--surface); color: var(--text);
+  border-radius: 22px 22px 0 0; box-shadow: 0 -14px 44px rgba(0, 0, 0, .38);
+  padding: 14px 16px calc(16px + env(safe-area-inset-bottom));
+}
+@media (min-width: 640px) {
+  .sheet-ed-backdrop { align-items: center; padding: 18px; }
+  .sheet-ed { border-radius: 20px; padding: 18px 20px 20px; box-shadow: 0 24px 60px rgba(0, 0, 0, .4); }
+}
+.sheet-ed-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.sheet-ed-head h3 { margin: 0; font-size: 17px; font-weight: 800; color: var(--ink); }
+.sheet-ed-x { width: 40px; height: 40px; min-height: 40px; border-radius: 50%; border: 1px solid var(--border); background: var(--surface-alt); color: var(--ink); font-size: 15px; font-weight: 800; line-height: 1; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+.sheet-ed-body { display: flex; flex-direction: column; gap: 8px; }
+.sheet-ed-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sheet-ed-lbl { font-size: 12.5px; font-weight: 800; color: var(--ink); margin-right: 2px; }
+.sheet-ed-textarea { width: 100%; min-height: 68px; box-sizing: border-box; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); color: var(--text); font: inherit; font-size: 15px; line-height: 1.35; padding: 10px 12px; resize: vertical; }
+.sheet-ed-textarea:focus { border-color: var(--accent); outline: 2px solid #e6c65c; outline-offset: 1px; }
+.se-seg { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; background: var(--surface-alt); }
+.se-seg-btn { min-height: 40px; padding: 6px 12px; border: 0; background: transparent; color: var(--ink); font-size: 12.5px; font-weight: 800; line-height: 1.15; white-space: nowrap; }
+.se-seg-btn + .se-seg-btn { border-left: 1px solid var(--border); }
+.se-seg-btn.is-on { background: var(--ink); color: #fff; }
+.se-stepper { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; background: var(--surface-alt); }
+.se-step-btn { width: 42px; min-height: 40px; border: 0; background: transparent; color: var(--ink); font-size: 19px; font-weight: 800; line-height: 1; padding: 0; }
+.se-step-val { min-width: 56px; text-align: center; font-size: 13px; font-weight: 800; color: var(--text); font-variant-numeric: tabular-nums; }
+.se-bold-btn { min-height: 40px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--ink); font-size: 12.5px; font-weight: 800; display: inline-flex; align-items: center; gap: 5px; }
+.se-bold-btn.is-on { background: var(--ink); border-color: var(--ink); color: #fff; }
+.sheet-ed-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.se-sw { width: 32px; height: 32px; min-height: 32px; border-radius: 50%; border: 2px solid rgba(0, 0, 0, .16); padding: 0; flex: 0 0 auto; }
+.se-sw.is-on { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--gold); border-color: var(--gold); }
+.se-color-in { width: 40px; height: 34px; min-height: 34px; padding: 0 2px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-alt); }
+.sheet-ed-resets { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.sheet-ed-resets .btn { min-height: 42px; padding: 8px 12px; font-size: 12.5px; border-radius: 12px; }
+.sheet-ed-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 12px; }
+.sheet-ed-actions .btn { flex: 1 1 0; min-height: 48px; font-size: 15px; border-radius: 14px; }
+@media (min-width: 640px) { .sheet-ed-actions .btn { flex: 0 0 auto; min-width: 96px; } }

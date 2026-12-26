@@ -34,8 +34,11 @@
 
   /* Synced key prefixes come from app.js BACKUP_PREFIXES via start({ prefixes }):
      item_patch:, std_patch:, cond_patch:, check_patch:, check_ym:,
-     check_machine:, user_items:, inj_ps_patch: — and label_patch: (#11583,
-     the Owner-only 화면 문구 수정 overrides, stored as label_patch:ko).
+     check_machine:, user_items:, inj_ps_patch: — label_patch: (#11583,
+     the Owner-only 화면 문구 수정 overrides, stored as label_patch:ko) and
+     sheet_patch: (v12 #12395/#12403, the Owner-only 성형조건표/체크시트 cell
+     text + design patches: sheet_patch:global:p1|p2 and
+     sheet_patch:item:<itemId>:p1|p2).
      Any key starting with one of these prefixes is pushed/pulled live. */
   var PREFIXES = [];
   var started = false;

@@ -1035,6 +1035,372 @@
     labelRowSync(target);
   }
 
+  /* ═══════════════════════════════════════════════════════════════
+     OWNER SHEET CELL EDITOR (#12395 / #12403) — per-cell text + design
+     edits for the 성형조건표 (P1) and 체크시트 (P2) sheets.
+     Storage (all synced: BACKUP_PREFIXES → Firebase live sync + backup):
+       sheet_patch:global:p1 | sheet_patch:global:p2   (전체 공통 — all items)
+       sheet_patch:item:<itemId>:p1 | ...:p2           (이 품목만 — this item)
+     Each map is { "<cell key>": { text?: "...", st?: { fs, fw, ta, c, bg } } }.
+     Strictly Owner-only (Master PIN): Public & Editor views never get the
+     ✏️ 편집 pill, never get data-cell-key tags and — with no saved patch —
+     the exact same clean HTML as before. ═══════════════════════════════ */
+  var SHEET_FS_MIN = 6, SHEET_FS_MAX = 60;
+  var SHEET_PATCH_HEX = /^#[0-9a-fA-F]{6}$/;
+  function sheetHex(v) { return (typeof v === "string" && SHEET_PATCH_HEX.test(v)) ? v.toLowerCase() : ""; }
+  function sheetPatchKeyOf(scope, itemId, sheet) {
+    return scope === "global" ? ("sheet_patch:global:" + sheet) : ("sheet_patch:item:" + Number(itemId) + ":" + sheet);
+  }
+  function sheetPatchSanitizeEntry(e) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+    var out = {};
+    if (Object.prototype.hasOwnProperty.call(e, "text") && typeof e.text === "string") out.text = e.text.slice(0, 500);
+    var st = e.st;
+    if (st && typeof st === "object") {
+      var s2 = {};
+      var fs = Number(st.fs);
+      if (isFinite(fs) && fs >= SHEET_FS_MIN && fs <= SHEET_FS_MAX) s2.fs = Math.round(fs * 10) / 10;
+      if (st.fw === 400 || st.fw === 700) s2.fw = st.fw;
+      if (st.ta === "left" || st.ta === "center" || st.ta === "right") s2.ta = st.ta;
+      var c = sheetHex(st.c); if (c) s2.c = c;
+      var bg = sheetHex(st.bg); if (bg) s2.bg = bg;
+      if (Object.keys(s2).length) out.st = s2;
+    }
+    if (!Object.prototype.hasOwnProperty.call(out, "text") && !out.st) return null;
+    return out;
+  }
+  function sheetPatchLoadScope(scope, itemId, sheet) {
+    var raw = lsGetJSON(sheetPatchKeyOf(scope, itemId, sheet));
+    var out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    Object.keys(raw).forEach(function (k) {
+      var e = sheetPatchSanitizeEntry(raw[k]);
+      if (e) out[k] = e;
+    });
+    return out;
+  }
+  function sheetPatchMerged(itemId, sheet) {
+    var g = sheetPatchLoadScope("global", itemId, sheet);
+    var it = (itemId != null) ? sheetPatchLoadScope("item", itemId, sheet) : {};
+    var out = {};
+    Object.keys(g).forEach(function (k) { out[k] = g[k]; });
+    Object.keys(it).forEach(function (k) {
+      var cur = out[k] || {};
+      var nxt = {};
+      if (Object.prototype.hasOwnProperty.call(cur, "text")) nxt.text = cur.text;
+      if (Object.prototype.hasOwnProperty.call(it[k], "text")) nxt.text = it[k].text;
+      var st = {};
+      if (cur.st) Object.keys(cur.st).forEach(function (f) { st[f] = cur.st[f]; });
+      if (it[k].st) Object.keys(it[k].st).forEach(function (f) { st[f] = it[k].st[f]; });
+      if (Object.keys(st).length) nxt.st = st;
+      out[k] = nxt;
+    });
+    return out;
+  }
+  function sheetPatchWriteScope(scope, itemId, sheet, map) {
+    var out = {};
+    Object.keys(map || {}).forEach(function (k) {
+      var e = sheetPatchSanitizeEntry(map[k]);
+      if (e) out[k] = e;
+    });
+    var sk = sheetPatchKeyOf(scope, itemId, sheet);
+    if (Object.keys(out).length) return lsSetJSON(sk, out);
+    lsRemove(sk);
+    return true;
+  }
+  /* Inline CSS for a saved cell patch — !important so the Owner's design
+     wins on screen, in the zoom overlay AND in the @media print sheet. */
+  function sheetStyleCss(entry) {
+    if (!entry || !entry.st) return "";
+    var st = entry.st, css = "";
+    if (typeof st.fs === "number" && isFinite(st.fs)) css += "font-size:" + st.fs + "px !important;";
+    if (st.fw === 400 || st.fw === 700) css += "font-weight:" + st.fw + " !important;";
+    if (st.ta === "left" || st.ta === "center" || st.ta === "right") css += "text-align:" + st.ta + " !important;";
+    if (sheetHex(st.c)) css += "color:" + st.c + " !important;";
+    if (sheetHex(st.bg)) css += "background-color:" + st.bg + " !important;";
+    return css;
+  }
+  function sheetStyleAttr(entry) {
+    var css = sheetStyleCss(entry);
+    return css ? ' style="' + attr(css) + '"' : "";
+  }
+  function sheetPatchedText(entry, original) {
+    if (entry && Object.prototype.hasOwnProperty.call(entry, "text")) return String(entry.text == null ? "" : entry.text);
+    return original == null ? "" : String(original);
+  }
+  function sheetTextHtml(s) { return esc(s).replace(/\n/g, "<br>"); }
+  function sheetEditTagOn() {
+    return !!(state && state.sheetEdit && state.sheetEdit.on && authIsOwner());
+  }
+  /* Data values default to 이 품목만; fixed labels / headings default to 전체 공통. */
+  var SHEET_ITEM_SCOPE_RE = /^(?:p1:(?:carVal|procHeadVal|procNoVal|bigProcVal|nameVal|materialVal|processNameVal|codeVal|cycleVal|prodVal|equipVal|cvVal|yearQtyVal|revDateVal|revReasonVal|revConfirmVal|revNoteVal|revNoVal|heatUpper|heatLower|moldTempUpper|moldTempLower|heatMethod|moldTempMethod|meterTotal|meter1|meter2|meter3|meterMethod|chamberTemp|chamberMethod|chargeTime|chargeMethod|sprueTemp|sprueMethod|injectionTime|injectionTimeMethod|cureTime|cureMethod|inj1a|inj1b|inj2a|inj2b|inj3a|inj3b|injectionPressure|injectionPressureMethod|moldOpenTime|moldOpenMethod|gasVent|nozzle|insp[1-4](?:Item|Spec|Method|Cycle|Action)|abnormalBody|importantNote)|p2:(?:carVal|codeVal|nameVal|equipVal|item\d+|spec\d+|method\d+|cycle\d+|sub\d+|checkNote|rule\d))$/;
+  function sheetKeyDefaultScope(key) {
+    return SHEET_ITEM_SCOPE_RE.test(String(key || "")) ? "item" : "global";
+  }
+  function sheetEditToggleHtml(sheet) {
+    if (!authIsOwner()) return "";
+    var on = !!(state.sheetEdit && state.sheetEdit.on);
+    var lab = biText(on ? "se.editOn" : "se.edit");
+    return '<button type="button" class="btn btn-ghost sheet-edit-toggle no-print' + (on ? " is-on" : "") + '" data-action="sheet-edit-toggle" data-sheet="' + attr(sheet) + '" aria-pressed="' + (on ? "true" : "false") + '" aria-label="' + attr(lab) + '" title="' + attr(lab) + '"><span class="se-ico" aria-hidden="true">✏️</span><span class="se-txt">' + bi(on ? "se.editOn" : "se.edit") + '</span></button>';
+  }
+  function toggleSheetEditMode() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    state.sheetEdit.on = !state.sheetEdit.on;
+    var y = 0;
+    try { y = window.pageYOffset || 0; } catch (e) {}
+    closeZoom();
+    render();
+    try { window.scrollTo(0, y); } catch (e2) {}
+    if (state.sheetEdit.on) toast(biText("se.editToast"));
+  }
+  function sheetRgbToHex(v) {
+    var s = String(v == null ? "" : v).trim();
+    if (SHEET_PATCH_HEX.test(s)) return s.toLowerCase();
+    if (/^#[0-9a-fA-F]{3}$/.test(s)) return ("#" + s.charAt(1) + s.charAt(1) + s.charAt(2) + s.charAt(2) + s.charAt(3) + s.charAt(3)).toLowerCase();
+    var m = /^rgba?\(([^)]+)\)$/i.exec(s);
+    if (!m) return "";
+    var p = m[1].split(",").map(function (x) { return parseFloat(x); });
+    if (p.length < 3) return "";
+    var a = p.length >= 4 ? p[3] : 1;
+    if (!isFinite(a) || a <= 0.01) return "";
+    var h = function (n) { n = Math.max(0, Math.min(255, Math.round(n))); return ("0" + n.toString(16)).slice(-2); };
+    return "#" + h(p[0]) + h(p[1]) + h(p[2]);
+  }
+  function sheetCellElement(key) {
+    try {
+      var z = $("#zoom-root");
+      if (z && z.querySelector) { var e1 = z.querySelector('[data-cell-key="' + key + '"]'); if (e1) return e1; }
+      var a = $("#app");
+      if (a && a.querySelector) { var e2 = a.querySelector('[data-cell-key="' + key + '"]'); if (e2) return e2; }
+    } catch (e) {}
+    return null;
+  }
+  function sheetElPlainText(el) {
+    try {
+      var html = String((el && el.innerHTML) || "").replace(/<br\s*\/?>/gi, "\n");
+      if (typeof document !== "undefined" && document.createElement) {
+        var d = document.createElement("div");
+        d.innerHTML = html;
+        if (typeof d.textContent === "string") return d.textContent.replace(/\u00a0/g, " ");
+      }
+    } catch (e) {}
+    return String((el && el.textContent) || "");
+  }
+  function sheetCellInitial(el) {
+    var out = { fs: 12, bold: false, align: "center", color: "#111111", bg: "" };
+    try {
+      var cs = (typeof window.getComputedStyle === "function" && el) ? window.getComputedStyle(el) : null;
+      if (!cs) return out;
+      var fs = parseFloat(cs.fontSize);
+      if (isFinite(fs) && fs > 0) out.fs = Math.round(fs * 10) / 10;
+      var fw = parseInt(cs.fontWeight, 10);
+      if (!isFinite(fw)) fw = (String(cs.fontWeight) === "bold") ? 700 : 400;
+      out.bold = fw >= 600;
+      var ta = String(cs.textAlign || "").toLowerCase();
+      out.align = (ta === "right" || ta === "end") ? "right" : (ta === "left" || ta === "start") ? "left" : "center";
+      out.color = sheetRgbToHex(cs.color) || "#111111";
+      out.bg = sheetRgbToHex(cs.backgroundColor) || "";
+    } catch (e) {}
+    return out;
+  }
+  var SHEET_EDITOR = null;
+  var SHEET_COLOR_PRESETS = ["#111111", "#0e2c57", "#0e5c46", "#c62828", "#ffffff", "#5f6b64"];
+  var SHEET_BG_PRESETS = ["#ffffff", "#fff176", "#bae6fd", "#b2dfdb", "#fef3c7", "#f1f5f9", "#fee2e2"];
+  function sheetEditorHtml() {
+    var E = SHEET_EDITOR;
+    if (!E) return "";
+    var swCol = SHEET_COLOR_PRESETS.map(function (c) {
+      return '<button type="button" class="se-sw' + (String(E.cur.color).toLowerCase() === c ? " is-on" : "") + '" data-se-color="' + c + '" style="background:' + c + '" aria-label="' + c + '" aria-pressed="' + (String(E.cur.color).toLowerCase() === c ? "true" : "false") + '"></button>';
+    }).join("");
+    var swBg = SHEET_BG_PRESETS.map(function (c) {
+      return '<button type="button" class="se-sw' + (String(E.cur.bg).toLowerCase() === c ? " is-on" : "") + '" data-se-bg="' + c + '" style="background:' + c + '" aria-label="' + c + '" aria-pressed="' + (String(E.cur.bg).toLowerCase() === c ? "true" : "false") + '"></button>';
+    }).join("");
+    var al = function (v, key) {
+      return '<button type="button" class="se-seg-btn' + (E.cur.align === v ? " is-on" : "") + '" data-se-align="' + v + '" aria-pressed="' + (E.cur.align === v ? "true" : "false") + '">' + bi(key) + '</button>';
+    };
+    var fsTxt = (Math.round(Number(E.cur.fs) * 10) / 10) + "px";
+    return '<div class="modal-backdrop sheet-ed-backdrop" id="sheet-edit-backdrop">' +
+      '<div class="sheet-ed" role="dialog" aria-modal="true" aria-labelledby="sheet-ed-title">' +
+        '<div class="sheet-ed-head"><h3 id="sheet-ed-title">✏️ ' + bi("se.title") + '</h3>' +
+          '<button type="button" class="sheet-ed-x" id="sheet-ed-close" aria-label="' + attr(biText("se.close")) + '" title="' + attr(biText("se.close")) + '">✕</button></div>' +
+        '<div class="sheet-ed-body">' +
+          '<div class="sheet-ed-row"><span class="sheet-ed-lbl">' + bi("se.scope") + '</span>' +
+            '<div class="se-seg" role="group">' +
+              '<button type="button" class="se-seg-btn' + (E.scope === "item" ? " is-on" : "") + '" data-se-scope="item" aria-pressed="' + (E.scope === "item" ? "true" : "false") + '">' + bi("se.scopeItem") + '</button>' +
+              '<button type="button" class="se-seg-btn' + (E.scope === "global" ? " is-on" : "") + '" data-se-scope="global" aria-pressed="' + (E.scope === "global" ? "true" : "false") + '">' + bi("se.scopeGlobal") + '</button>' +
+            '</div></div>' +
+          '<label class="sheet-ed-lbl" for="sheet-ed-text">' + bi("se.text") + '</label>' +
+          '<textarea id="sheet-ed-text" class="sheet-ed-textarea" rows="3" maxlength="500" spellcheck="false" autocomplete="off">' + esc(E.cur.text) + '</textarea>' +
+          '<div class="sheet-ed-row"><span class="sheet-ed-lbl">' + bi("se.fontSize") + '</span>' +
+            '<div class="se-stepper">' +
+              '<button type="button" class="se-step-btn" id="sheet-ed-fs-minus" aria-label="-">−</button>' +
+              '<span class="se-step-val" id="sheet-ed-fs-val">' + esc(fsTxt) + '</span>' +
+              '<button type="button" class="se-step-btn" id="sheet-ed-fs-plus" aria-label="+">+</button>' +
+            '</div>' +
+            '<button type="button" class="se-bold-btn' + (E.cur.bold ? " is-on" : "") + '" id="sheet-ed-bold" aria-pressed="' + (E.cur.bold ? "true" : "false") + '"><b>B</b> ' + bi("se.bold") + '</button></div>' +
+          '<div class="sheet-ed-row"><span class="sheet-ed-lbl">' + bi("se.align") + '</span>' +
+            '<div class="se-seg" role="group">' + al("left", "se.alignLeft") + al("center", "se.alignCenter") + al("right", "se.alignRight") + '</div></div>' +
+          '<div class="sheet-ed-row"><span class="sheet-ed-lbl">' + bi("se.color") + '</span>' +
+            '<div class="sheet-ed-swatches">' + swCol +
+              '<input type="color" class="se-color-in" id="sheet-ed-color" value="' + attr(/^#[0-9a-f]{6}$/.test(String(E.cur.color).toLowerCase()) ? E.cur.color : "#111111") + '" aria-label="' + attr(biText("se.color")) + '"></div></div>' +
+          '<div class="sheet-ed-row"><span class="sheet-ed-lbl">' + bi("se.bg") + '</span>' +
+            '<div class="sheet-ed-swatches">' + swBg +
+              '<input type="color" class="se-color-in" id="sheet-ed-bg" value="' + attr(/^#[0-9a-f]{6}$/.test(String(E.cur.bg).toLowerCase()) ? E.cur.bg : "#ffffff") + '" aria-label="' + attr(biText("se.bg")) + '"></div></div>' +
+          '<div class="sheet-ed-resets">' +
+            '<button type="button" class="btn btn-ghost se-reset-cell" id="sheet-ed-reset-cell">↺ ' + bi("se.resetCell") + '</button>' +
+            '<button type="button" class="btn btn-danger se-reset-all" id="sheet-ed-reset-all">' + bi("se.resetAll") + '</button></div>' +
+        '</div>' +
+        '<div class="sheet-ed-actions">' +
+          '<button type="button" class="btn btn-ghost" id="sheet-ed-cancel">' + bi("se.cancel") + '</button>' +
+          '<button type="button" class="btn btn-gold" id="sheet-ed-apply">✓ ' + bi("se.apply") + '</button></div>' +
+      '</div></div>';
+  }
+  function closeSheetCellEditor() {
+    SHEET_EDITOR = null;
+    var root = $("#modal-root");
+    if (root) root.innerHTML = "";
+    updateTopMask();
+  }
+  function renderSheetCellEditor() {
+    var root = $("#modal-root");
+    if (!root || !SHEET_EDITOR) return;
+    root.innerHTML = sheetEditorHtml();
+    var E = SHEET_EDITOR;
+    var textEl = $("#sheet-ed-text");
+    if (textEl && textEl.addEventListener) {
+      textEl.addEventListener("input", function () { E.cur.text = String(textEl.value == null ? "" : textEl.value); });
+    }
+    var on = function (sel, fn) { var el = $(sel); if (el && el.addEventListener) el.addEventListener("click", function (e) { if (e && e.preventDefault) e.preventDefault(); fn(e); }); };
+    on("#sheet-ed-close", closeSheetCellEditor);
+    on("#sheet-ed-cancel", closeSheetCellEditor);
+    on("#sheet-ed-apply", applySheetCellEditor);
+    on("#sheet-ed-reset-cell", resetSheetCell);
+    on("#sheet-ed-reset-all", askResetSheetAll);
+    on("#sheet-ed-bold", function () { E.cur.bold = !E.cur.bold; renderSheetCellEditor(); });
+    on("#sheet-ed-fs-minus", function () { E.cur.fs = Math.max(SHEET_FS_MIN, Math.round((Number(E.cur.fs) - 1) * 10) / 10); renderSheetCellEditor(); });
+    on("#sheet-ed-fs-plus", function () { E.cur.fs = Math.min(SHEET_FS_MAX, Math.round((Number(E.cur.fs) + 1) * 10) / 10); renderSheetCellEditor(); });
+    $$("[data-se-scope]").forEach(function (b) { b.addEventListener("click", function () { E.scope = b.getAttribute("data-se-scope") === "global" ? "global" : "item"; renderSheetCellEditor(); }); });
+    $$("[data-se-align]").forEach(function (b) { b.addEventListener("click", function () { E.cur.align = b.getAttribute("data-se-align") || "center"; renderSheetCellEditor(); }); });
+    $$("[data-se-color]").forEach(function (b) { b.addEventListener("click", function () { E.cur.color = b.getAttribute("data-se-color") || "#111111"; renderSheetCellEditor(); }); });
+    $$("[data-se-bg]").forEach(function (b) { b.addEventListener("click", function () { E.cur.bg = b.getAttribute("data-se-bg") || "#ffffff"; renderSheetCellEditor(); }); });
+    var ci = $("#sheet-ed-color");
+    if (ci && ci.addEventListener) ci.addEventListener("input", function () { E.cur.color = sheetHex(ci.value) || E.cur.color; });
+    if (ci && ci.addEventListener) ci.addEventListener("change", function () { E.cur.color = sheetHex(ci.value) || E.cur.color; renderSheetCellEditor(); });
+    var bi2 = $("#sheet-ed-bg");
+    if (bi2 && bi2.addEventListener) bi2.addEventListener("input", function () { E.cur.bg = sheetHex(bi2.value) || E.cur.bg; });
+    if (bi2 && bi2.addEventListener) bi2.addEventListener("change", function () { E.cur.bg = sheetHex(bi2.value) || E.cur.bg; renderSheetCellEditor(); });
+    var bd = $("#sheet-edit-backdrop");
+    if (bd && bd.addEventListener) bd.addEventListener("click", function (e) { if (e.target && e.target.id === "sheet-edit-backdrop") closeSheetCellEditor(); });
+  }
+  function openSheetCellEditor(sheet, key) {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return; }
+    var itemId = (sheet === "p1") ? (state.standard ? state.standard.id : null) : (state.checkSheet ? state.checkSheet.id : null);
+    if (itemId == null) return;
+    var el = sheetCellElement(key);
+    if (!el) return;
+    var init = sheetCellInitial(el);
+    var initText = sheetElPlainText(el);
+    var g = sheetPatchLoadScope("global", itemId, sheet);
+    var it = sheetPatchLoadScope("item", itemId, sheet);
+    var scope = it[key] ? "item" : (g[key] ? "global" : sheetKeyDefaultScope(key));
+    SHEET_EDITOR = {
+      sheet: sheet, key: key, itemId: Number(itemId), scope: scope,
+      initText: initText,
+      init: { fs: init.fs, bold: init.bold, align: init.align, color: init.color, bg: init.bg },
+      cur: { text: initText, fs: init.fs, bold: init.bold, align: init.align, color: init.color, bg: init.bg }
+    };
+    renderSheetCellEditor();
+    updateTopMask();
+  }
+  function sheetRerenderAfterEdit(sheet) {
+    try {
+      if (sheet === "p1" && state.view === "standard") refreshSheetDom();
+      else if (sheet === "p2" && state.view === "checkSheet") refreshSheetDom();
+    } catch (e) {}
+  }
+  function sheetItemLogInfo(itemId) {
+    var it = ITEM_BY_ID.get(Number(itemId));
+    return { code: it ? it.code : "", name: it ? clean(it.name) : "" };
+  }
+  function applySheetCellEditor() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return false; }
+    var E = SHEET_EDITOR;
+    if (!E) return false;
+    var ta = $("#sheet-ed-text");
+    if (ta) E.cur.text = String(ta.value == null ? "" : ta.value);
+    var textChanged = (E.cur.text !== E.initText);
+    var stChanges = {};
+    if (E.cur.fs != null && E.init.fs != null && Math.abs(Number(E.cur.fs) - Number(E.init.fs)) > 0.05) stChanges.fs = Math.round(Number(E.cur.fs) * 10) / 10;
+    if (!!E.cur.bold !== !!E.init.bold) stChanges.fw = E.cur.bold ? 700 : 400;
+    if (E.cur.align !== E.init.align) stChanges.ta = E.cur.align;
+    if (String(E.cur.color || "").toLowerCase() !== String(E.init.color || "").toLowerCase()) stChanges.c = E.cur.color;
+    if (String(E.cur.bg || "").toLowerCase() !== String(E.init.bg || "").toLowerCase()) stChanges.bg = E.cur.bg;
+    if (!textChanged && !Object.keys(stChanges).length) {
+      closeSheetCellEditor();
+      toast(biText("se.noChange"));
+      return false;
+    }
+    var existing = sheetPatchLoadScope(E.scope, E.itemId, E.sheet);
+    var entry = existing[E.key] ? JSON.parse(JSON.stringify(existing[E.key])) : {};
+    if (textChanged) entry.text = E.cur.text;
+    if (Object.keys(stChanges).length) entry.st = Object.assign({}, entry.st || {}, stChanges);
+    existing[E.key] = entry;
+    sheetPatchWriteScope(E.scope, E.itemId, E.sheet, existing);
+    var info = sheetItemLogInfo(E.itemId);
+    info.which = E.sheet + "|" + E.key + "|" + E.scope;
+    recordAccessLog("edit_save", info);
+    closeSheetCellEditor();
+    sheetRerenderAfterEdit(E.sheet);
+    toast(biText("se.saved"));
+    return true;
+  }
+  function resetSheetCell() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return false; }
+    var E = SHEET_EDITOR;
+    if (!E) return false;
+    var g = sheetPatchLoadScope("global", E.itemId, E.sheet);
+    var it = sheetPatchLoadScope("item", E.itemId, E.sheet);
+    if (!g[E.key] && !it[E.key]) { toast(biText("se.resetNone")); return false; }
+    delete g[E.key]; delete it[E.key];
+    sheetPatchWriteScope("global", E.itemId, E.sheet, g);
+    sheetPatchWriteScope("item", E.itemId, E.sheet, it);
+    var info = sheetItemLogInfo(E.itemId);
+    info.which = E.sheet + "|" + E.key + "|reset";
+    recordAccessLog("edit_save", info);
+    closeSheetCellEditor();
+    sheetRerenderAfterEdit(E.sheet);
+    toast(biText("se.resetDone"));
+    return true;
+  }
+  function resetSheetAll() {
+    if (!authIsOwner()) { toast(biText("auth.ownerOnly")); return false; }
+    var E = SHEET_EDITOR;
+    if (!E) return false;
+    var g = sheetPatchLoadScope("global", E.itemId, E.sheet);
+    var it = sheetPatchLoadScope("item", E.itemId, E.sheet);
+    if (!Object.keys(g).length && !Object.keys(it).length) { toast(biText("se.resetNone")); closeSheetCellEditor(); return false; }
+    sheetPatchWriteScope("global", E.itemId, E.sheet, {});
+    sheetPatchWriteScope("item", E.itemId, E.sheet, {});
+    var info = sheetItemLogInfo(E.itemId);
+    info.which = E.sheet + "|all|reset";
+    recordAccessLog("edit_save", info);
+    closeSheetCellEditor();
+    sheetRerenderAfterEdit(E.sheet);
+    toast(biText("se.resetAllDone"));
+    return true;
+  }
+  function askResetSheetAll() {
+    var E = SHEET_EDITOR;
+    if (!E) return;
+    openModal({
+      titleHtml: bi("se.resetAll"),
+      bodyHtml: '<p>' + bi("se.resetAllBody") + '</p>',
+      confirmLabel: biText("se.resetAll"),
+      cancelLabel: biText("se.cancel"),
+      onConfirm: resetSheetAll
+    });
+  }
+
   /* ── runtime data ─────────────────────────────────────────────── */
   var ITEMS = [];
   var ITEM_BY_ID = new Map();
@@ -2256,7 +2622,8 @@
     checkSheet: { id: null, from: "detail" },
     chkZoom: 1,
     editCheck: { id: null, draft: null },
-    newCustom: { machines: [], photo: "", moldPhoto: "" }
+    newCustom: { machines: [], photo: "", moldPhoto: "" },
+    sheetEdit: { on: false }
   };
 
   /* ── toast / modal / zoom ─────────────────────────────────────── */
@@ -2291,9 +2658,39 @@
      translucent blur behind the clock / Dynamic Island. It stays transparent
      behind the intro splash, an open zoom overlay (#zoom-root) and modal
      dialogs — those paint their own full-screen surface. */
+  /* #12445 (IMG_8198 / IMG_8199) — iPhone Safari rubber-band overscroll on the
+     dark-navy Home used to expose the light #eef3ee page background above and
+     below the hero. On the dark Home we now put `home-dark-bg` on <html> so
+     html + body share the dark navy gradient edges (#0c203f top → #07162b
+     bottom) and the browser theme-color follows the active screen
+     (#0c203f on dark Home, #eef3ee on every light page). */
+  function updateHtmlBgTheme() {
+    try {
+      var de = document.documentElement;
+      if (!de) return;
+      var hs = $("#home-shell");
+      var onHome = !!(hs && hs.className != null && String(hs.className).indexOf("home-shell") >= 0);
+      var light = false;
+      if (onHome) { try { light = !!(hs.classList && hs.classList.contains && hs.classList.contains("light")); } catch (eL) {} }
+      var dark = onHome && !light;
+      if (de.classList) {
+        if (dark && de.classList.add) de.classList.add("home-dark-bg");
+        if (!dark && de.classList.remove) de.classList.remove("home-dark-bg");
+      }
+      var meta = null;
+      try { meta = document.querySelector ? document.querySelector('meta[name="theme-color"]') : null; } catch (eM) {}
+      if (meta && typeof meta.setAttribute === "function") meta.setAttribute("content", dark ? "#0c203f" : "#eef3ee");
+      var editing = !!(state && state.sheetEdit && state.sheetEdit.on && authIsOwner() && (state.view === "standard" || state.view === "checkSheet"));
+      if (de.classList) {
+        if (editing && de.classList.add) de.classList.add("sheet-edit-on");
+        if (!editing && de.classList.remove) de.classList.remove("sheet-edit-on");
+      }
+    } catch (e) {}
+  }
   function updateTopMask() {
     var m = $("#sa-top-mask");
     if (!m) return;
+    updateHtmlBgTheme();
     var base = "sa-top-mask";
     var zoomEl = $("#zoom-root");
     var zoomOpen = !!(zoomEl && String(zoomEl.innerHTML || "").replace(/\s+/g, "") !== "");
@@ -3346,6 +3743,31 @@
       return s == null ? "" : String(s);
     };
     var processName = val("processName", "성형");
+    /* v12 (#12395/#12403) — Owner-only Sheet Cell Editor hooks (성형조건표 P1).
+       tagOn is true only while the Owner has ✏️ 편집 ON, so Public / Editor and
+       every no-patch sheet keep the EXACT same HTML as before. */
+    var tagOn = sheetEditTagOn();
+    var patches = sheetPatchMerged(item.id, "p1");
+    var spData = function (key) {
+      var out = "";
+      if (tagOn) out += ' data-cell-key="' + attr(key) + '"';
+      out += sheetStyleAttr(patches[key]);
+      return out;
+    };
+    var spTxt = function (key, original) { return sheetTextHtml(sheetPatchedText(patches[key], original)); };
+    var spLeaf = function (key, html) {
+      var e = patches[key] || null;
+      if (!tagOn && !e) return html;
+      var gt = html.indexOf(">");
+      if (gt < 0) return html;
+      var open = html.slice(0, gt), rest = html.slice(gt + 1);
+      var attrs = (tagOn ? ' data-cell-key="' + attr(key) + '"' : "") + sheetStyleAttr(e);
+      if (e && Object.prototype.hasOwnProperty.call(e, "text")) {
+        var close = html.lastIndexOf("</");
+        if (close > gt) return open + attrs + ">" + sheetTextHtml(String(e.text == null ? "" : e.text)) + html.slice(close);
+      }
+      return open + attrs + ">" + rest;
+    };
     /* 2026-12-25 #9661 (IMG_8150): Page 1 subtitles come ONLY from the
        language the user selected (i18n packs) — the old hardcoded Indonesian
        lines leaked into every non-Korean language. ko → pure Korean only;
@@ -3361,29 +3783,33 @@
       return sub ? '<span class="p1-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : "";
     };
     var processSub = processName === "성형" ? p1SubText("sl.process") : "";
-    var lbl = function (ko, key, cls) {
-      return '<span class="p1-lbl' + (cls ? " " + cls : "") + '">' + esc(ko) + '</span>' + (key ? p1Sub(key) : '');
+    var lbl = function (ko, key, cls, ckey) {
+      return '<span class="p1-lbl' + (cls ? " " + cls : "") + '"' + (ckey ? spData(ckey) : "") + '>' + (ckey ? spTxt(ckey, ko) : esc(ko)) + '</span>' + (key ? p1Sub(key) : '');
     };
-    var methodHtmlP1 = function (raw) {
+    var methodHtmlP1 = function (raw, ckey) {
       var text = String(raw == null ? "" : raw).replace("설치치확인", "설정치확인").trim();
-      if (!text) return "";
-      var mkey = /기록/.test(text) ? "sl.writeDiarySub" : (/설정치확인/.test(text) ? "sl.checkStdSub" : "");
-      return '<span class="p1-method-main">' + esc(text) + '</span>' + (mkey ? p1Sub(mkey) : '');
+      var e = ckey ? patches[ckey] : null;
+      var hasT = !!(e && Object.prototype.hasOwnProperty.call(e, "text"));
+      if (!hasT && !text) return "";
+      var show = hasT ? String(e.text == null ? "" : e.text) : text;
+      var mkey = hasT ? "" : (/기록/.test(text) ? "sl.writeDiarySub" : (/설정치확인/.test(text) ? "sl.checkStdSub" : ""));
+      return '<span class="p1-method-main"' + (ckey ? spData(ckey) : "") + '>' + sheetTextHtml(show) + '</span>' + (mkey ? p1Sub(mkey) : '');
     };
-    var vstack = function (text, cls) {
-      var chars = String(text == null ? "" : text).replace(/\s+/g, "").split("");
-      return '<span class="p1-vstack' + (cls ? " " + cls : "") + '">' + chars.map(function (ch) {
+    var vstack = function (text, cls, ckey) {
+      var t = ckey ? sheetPatchedText(patches[ckey], text) : text;
+      var chars = String(t == null ? "" : t).replace(/\s+/g, "").split("");
+      return '<span class="p1-vstack' + (cls ? " " + cls : "") + '"' + (ckey ? spData(ckey) : "") + '>' + chars.map(function (ch) {
         return '<span>' + esc(ch) + '</span>';
       }).join("") + '</span>';
     };
-    var photoCell = function (label, url, isMold) {
+    var photoCell = function (label, url, isMold, ckey) {
       /* Photo boxes: only the real matching photo goes in its own box.
          No mold photo → clean white box (never reuse the product photo). */
       var content = url
         ? '<img class="p1-photo-img" src="' + attr(url) + '" alt="' + attr(label.replace(/\s+/g, "")) + '">'
         : '';
       return '<div class="p1-photo' + (isMold ? ' p1-photo-mold' : ' p1-photo-product') + '">' +
-        '<div class="p1-photo-label">' + vstack(label) + '</div>' +
+        '<div class="p1-photo-label">' + vstack(label, null, ckey) + '</div>' +
         '<div class="p1-photo-area">' + content + '</div></div>';
     };
     var h = '<div class="std-sheet p1-sheet"><div class="p1-frame">';
@@ -3391,12 +3817,12 @@
     /* ── Header: ST logo · 성형조건표 · 결재 / 배포본 ── */
     h += '<div class="p1-head">' +
       '<div class="p1-logo"><img src="' + attr(window.__ST_LOGO_DATA__ || "") + '" alt="ST"></div>' +
-      '<div class="p1-title"><div class="p1-title-ko">성형조건표</div>' + (p1SubText("sl.title") ? '<div class="p1-title-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.title")) + '</div>' : '') + '</div>' +
+      '<div class="p1-title">' + spLeaf("p1:title", '<div class="p1-title-ko">성형조건표</div>') + (p1SubText("sl.title") ? '<div class="p1-title-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.title")) + '</div>' : '') + '</div>' +
       '<div class="p1-approval">' +
-        '<div class="p1-appr-side"><span>결</span><span>재</span></div>' +
+        '<div class="p1-appr-side"' + spData("p1:apprSide") + '>' + String(sheetPatchedText(patches["p1:apprSide"], "결재")).replace(/\s+/g, "").split("").map(function (ch) { return '<span>' + esc(ch) + '</span>'; }).join("") + '</div>' +
         '<div class="p1-appr-main">' +
-          '<div class="p1-appr-head"><div>작 성</div><div>검 토</div><div>승 인</div></div>' +
-          '<div class="p1-appr-body"><div class="p1-dist-box">배 포 본</div></div>' +
+          '<div class="p1-appr-head">' + spLeaf("p1:apprCreate", '<div>작 성</div>') + spLeaf("p1:apprReview", '<div>검 토</div>') + spLeaf("p1:apprApprove", '<div>승 인</div>') + '</div>' +
+          '<div class="p1-appr-body">' + spLeaf("p1:distBox", '<div class="p1-dist-box">배 포 본</div>') + '</div>' +
         '</div>' +
       '</div></div>';
 
@@ -3405,102 +3831,102 @@
       '<col style="width:6.47%"><col style="width:16.8%"><col style="width:6.46%"><col style="width:17.45%">' +
       '<col style="width:8.17%"><col style="width:13.07%"><col style="width:17.67%"><col style="width:13.91%"></colgroup><tbody>' +
       '<tr class="p1-meta-r1">' +
-        '<td>' + lbl("차 종") + '</td><td class="p1-val">' + esc(val("car", clean(item.car))) + '</td>' +
-        '<td>' + lbl("공정번호") + '</td><td class="p1-meta-proc-head">' + lbl("공 정 명", "sl.processName") + '</td>' +
-        '<td colspan="4" class="p1-val"></td></tr>' +
+        '<td>' + lbl("차 종", null, null, "p1:carLabel") + '</td>' + spLeaf("p1:carVal", '<td class="p1-val">' + esc(val("car", clean(item.car))) + '</td>') +
+        '<td>' + lbl("공정번호", null, null, "p1:procNoLabel") + '</td><td class="p1-meta-proc-head">' + lbl("공 정 명", "sl.processName", null, "p1:procNameHeadLabel") + '</td>' +
+        spLeaf("p1:procHeadVal", '<td colspan="4" class="p1-val"></td>') + '</tr>' +
       '<tr class="p1-meta-r2">' +
-        '<td>' + lbl("품명", "sl.name") + '</td><td class="p1-val">' + esc(val("name", clean(item.name))) + '</td>' +
-        '<td rowspan="3" class="p1-val p1-procno">' + esc(val("processNo")) + '</td>' +
-        '<td rowspan="3" class="p1-big-proc"><div class="p1-big-proc-ko">' + esc(processName) + '</div>' + (processSub ? '<div class="p1-big-proc-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(processSub) + '</div>' : '') + '</td>' +
-        '<td>' + lbl("재질", "sl.material") + '</td>' +
-        '<td class="p1-val p1-material">' + esc(val("material", clean(item.rubber))) + '</td>' +
-        '<td>' + lbl("공정명", "sl.processName") + '</td><td class="p1-val">' + esc(processName) + '</td></tr>' +
+        '<td>' + lbl("품명", "sl.name", null, "p1:nameLabel") + '</td>' + spLeaf("p1:nameVal", '<td class="p1-val">' + esc(val("name", clean(item.name))) + '</td>') +
+        spLeaf("p1:procNoVal", '<td rowspan="3" class="p1-val p1-procno">' + esc(val("processNo")) + '</td>') +
+        '<td rowspan="3" class="p1-big-proc">' + spLeaf("p1:bigProcVal", '<div class="p1-big-proc-ko">' + esc(processName) + '</div>') + (processSub ? '<div class="p1-big-proc-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(processSub) + '</div>' : '') + '</td>' +
+        '<td>' + lbl("재질", "sl.material", null, "p1:materialLabel") + '</td>' +
+        spLeaf("p1:materialVal", '<td class="p1-val p1-material">' + esc(val("material", clean(item.rubber))) + '</td>') +
+        '<td>' + lbl("공정명", "sl.processName", null, "p1:processNameLabel") + '</td>' + spLeaf("p1:processNameVal", '<td class="p1-val">' + esc(processName) + '</td>') + '</tr>' +
       '<tr class="p1-meta-r3">' +
-        '<td>' + lbl("품번", "sl.code") + '</td><td class="p1-val p1-code">' + esc(val("code", item.code)) + '</td>' +
-        '<td>' + lbl("사이클타임", "sl.cycleTime") + '</td><td class="p1-val">' + esc(fmtCleanNum(val("cycleTime"))) + '</td>' +
-        '<td>' + lbl("생산수량/Hr", "sl.prodPerHour") + '</td><td class="p1-val">' + esc(fmtCleanNum(val("prodPerHour"))) + '</td></tr>' +
+        '<td>' + lbl("품번", "sl.code", null, "p1:codeLabel") + '</td>' + spLeaf("p1:codeVal", '<td class="p1-val p1-code">' + esc(val("code", item.code)) + '</td>') +
+        '<td>' + lbl("사이클타임", "sl.cycleTime", null, "p1:cycleLabel") + '</td>' + spLeaf("p1:cycleVal", '<td class="p1-val">' + esc(fmtCleanNum(val("cycleTime"))) + '</td>') +
+        '<td>' + lbl("생산수량/Hr", "sl.prodPerHour", null, "p1:prodLabel") + '</td>' + spLeaf("p1:prodVal", '<td class="p1-val">' + esc(fmtCleanNum(val("prodPerHour"))) + '</td>') + '</tr>' +
       '<tr class="p1-meta-r4">' +
-        '<td>' + lbl("설비명", "sl.equipment") + '</td><td class="p1-val">' + esc(val("equipment")) + '</td>' +
-        '<td>' + lbl("C/V", "sl.cv") + '</td><td class="p1-val">' + esc(val("cv", clean(item.cv))) + '</td>' +
-        '<td>' + lbl("년간수량") + '</td><td class="p1-val">' + esc(fmtCleanNum(val("yearlyQty"))) + '</td></tr>' +
+        '<td>' + lbl("설비명", "sl.equipment", null, "p1:equipLabel") + '</td>' + spLeaf("p1:equipVal", '<td class="p1-val">' + esc(val("equipment")) + '</td>') +
+        '<td>' + lbl("C/V", "sl.cv", null, "p1:cvLabel") + '</td>' + spLeaf("p1:cvVal", '<td class="p1-val">' + esc(val("cv", clean(item.cv))) + '</td>') +
+        '<td>' + lbl("년간수량", null, null, "p1:yearQtyLabel") + '</td>' + spLeaf("p1:yearQtyVal", '<td class="p1-val">' + esc(fmtCleanNum(val("yearlyQty"))) + '</td>') + '</tr>' +
       '</tbody></table>';
 
     /* ── Middle: revision + management + molding table (left) · mold/product photos (right) ── */
     h += '<div class="p1-mid">' +
       '<div class="p1-mid-left">' +
         '<table class="p1-rev"><colgroup><col style="width:6.15%"><col style="width:8.36%"><col style="width:12.37%"><col style="width:47.7%"><col style="width:13.3%"><col style="width:12.12%"></colgroup><tbody>' +
-          '<tr class="p1-rev-head"><td rowspan="3" class="p1-rev-label"><span>개 정</span><span>관 리</span></td><td rowspan="3" class="p1-rev-blank"></td>' +
-            '<td>' + lbl("개 정 일") + '</td><td>' + lbl("개 정 사 유") + '</td><td>' + lbl("확 인") + '</td><td>' + lbl("비 고") + '</td></tr>' +
-          '<tr class="p1-rev-row"><td class="p1-val">' + esc(val("revisionDate")) + '</td><td class="p1-val">' + esc(val("revisionReason")) + '</td><td class="p1-val">' + esc(val("revisionConfirm")) + '</td><td class="p1-val">' + esc(val("revisionNote")) + '</td></tr>' +
-          '<tr class="p1-rev-row"><td class="p1-val">' + esc(val("revision")) + '</td><td class="p1-val"></td><td class="p1-val"></td><td class="p1-val"></td></tr>' +
+          '<tr class="p1-rev-head">' + spLeaf("p1:revLabel", '<td rowspan="3" class="p1-rev-label"><span>개 정</span><span>관 리</span></td>') + '<td rowspan="3" class="p1-rev-blank"></td>' +
+            '<td>' + lbl("개 정 일", null, null, "p1:revDateLabel") + '</td><td>' + lbl("개 정 사 유", null, null, "p1:revReasonLabel") + '</td><td>' + lbl("확 인", null, null, "p1:revConfirmLabel") + '</td><td>' + lbl("비 고", null, null, "p1:revNoteLabel") + '</td></tr>' +
+          '<tr class="p1-rev-row">' + spLeaf("p1:revDateVal", '<td class="p1-val">' + esc(val("revisionDate")) + '</td>') + spLeaf("p1:revReasonVal", '<td class="p1-val">' + esc(val("revisionReason")) + '</td>') + spLeaf("p1:revConfirmVal", '<td class="p1-val">' + esc(val("revisionConfirm")) + '</td>') + spLeaf("p1:revNoteVal", '<td class="p1-val">' + esc(val("revisionNote")) + '</td>') + '</tr>' +
+          '<tr class="p1-rev-row">' + spLeaf("p1:revNoVal", '<td class="p1-val">' + esc(val("revision")) + '</td>') + '<td class="p1-val"></td><td class="p1-val"></td><td class="p1-val"></td></tr>' +
         '</tbody></table>' +
-        '<div class="p1-manage-banner"><span class="p1-manage-ko">관 리 항 목</span>' + (p1SubText("sl.manageItems") ? '<span class="p1-manage-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.manageItems")) + '</span>' : '') + '</div>' +
+        '<div class="p1-manage-banner">' + spLeaf("p1:manageBanner", '<span class="p1-manage-ko">관 리 항 목</span>') + (p1SubText("sl.manageItems") ? '<span class="p1-manage-sub" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.manageItems")) + '</span>' : '') + '</div>' +
         '<table class="p1-main"><colgroup><col style="width:6.2%"><col style="width:8.5%"><col style="width:9.2%"><col style="width:12.2%"><col style="width:15.2%"><col style="width:15.4%"><col style="width:7.7%"><col style="width:7.7%"><col style="width:17.4%"></colgroup><tbody>' +
-          '<tr class="p1-main-head"><td rowspan="12" class="p1-molding-strip">' + vstack("성형조건") + (p1SubText("sl.moldingCond") ? '<span class="p1-strip-latin" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.moldingCond")) + '</span>' : '') + '</td>' +
-            '<td colspan="2">' + lbl("항 목", "sl.item") + '</td><td>' + lbl("관 리 기 준", "sl.standard") + '</td><td>' + lbl("준 수 방 안", "sl.method") + '</td>' +
-            '<td>' + lbl("항 목", "sl.item") + '</td><td colspan="2">' + lbl("관 리 기 준", "sl.standard") + '</td><td>' + lbl("준 수 방 안", "sl.method") + '</td></tr>' +
+          '<tr class="p1-main-head"><td rowspan="12" class="p1-molding-strip">' + vstack("성형조건", null, "p1:moldingStrip") + (p1SubText("sl.moldingCond") ? '<span class="p1-strip-latin" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.moldingCond")) + '</span>' : '') + '</td>' +
+            '<td colspan="2">' + lbl("항 목", "sl.item", null, "p1:headItem1") + '</td><td>' + lbl("관 리 기 준", "sl.standard", null, "p1:headStd1") + '</td><td>' + lbl("준 수 방 안", "sl.method", null, "p1:headMethod1") + '</td>' +
+            '<td>' + lbl("항 목", "sl.item", null, "p1:headItem2") + '</td><td colspan="2">' + lbl("관 리 기 준", "sl.standard", null, "p1:headStd2") + '</td><td>' + lbl("준 수 방 안", "sl.method", null, "p1:headMethod2") + '</td></tr>' +
 
-          '<tr class="p1-mr1"><td rowspan="2" class="p1-item-name">' + lbl("가황", null, "p1-lines") + '<span class="p1-sub p1-word2">온도</span>' + p1Sub("sl.heatTemp") + '</td>' +
-            '<td class="p1-bg-yellow">' + lbl("상금형", "sl.upperMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("heatUpper"))) + '</td>' +
-            '<td rowspan="2">' + methodHtmlP1(val("heatMethod")) + '</td>' +
-            '<td rowspan="4" class="p1-item-name">' + lbl("사출계량치(참고치)", "sl.meterTotal") + '</td>' +
-            '<td colspan="2" class="p1-val">' + esc(val("meterTotal")) + '</td><td rowspan="4">' + methodHtmlP1(val("meterMethod")) + '</td></tr>' +
-          '<tr class="p1-mr2"><td class="p1-bg-cyan">' + lbl("하금형", "sl.lowerMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("heatLower"))) + '</td>' +
-            '<td colspan="2" class="p1-val">' + esc(val("meter1")) + '</td></tr>' +
+          '<tr class="p1-mr1"><td rowspan="2" class="p1-item-name">' + lbl("가황", null, "p1-lines", "p1:heatName") + spLeaf("p1:heatWord", '<span class="p1-sub p1-word2">온도</span>') + p1Sub("sl.heatTemp") + '</td>' +
+            '<td class="p1-bg-yellow">' + lbl("상금형", "sl.upperMold", null, "p1:upperMold1") + '</td>' + spLeaf("p1:heatUpper", '<td class="p1-val">' + esc(fmtTemp(val("heatUpper"))) + '</td>') +
+            '<td rowspan="2">' + methodHtmlP1(val("heatMethod"), "p1:heatMethod") + '</td>' +
+            '<td rowspan="4" class="p1-item-name">' + lbl("사출계량치(참고치)", "sl.meterTotal", null, "p1:meterName") + '</td>' +
+            spLeaf("p1:meterTotal", '<td colspan="2" class="p1-val">' + esc(val("meterTotal")) + '</td>') + '<td rowspan="4">' + methodHtmlP1(val("meterMethod"), "p1:meterMethod") + '</td></tr>' +
+          '<tr class="p1-mr2"><td class="p1-bg-cyan">' + lbl("하금형", "sl.lowerMold", null, "p1:lowerMold1") + '</td>' + spLeaf("p1:heatLower", '<td class="p1-val">' + esc(fmtTemp(val("heatLower"))) + '</td>') +
+            spLeaf("p1:meter1", '<td colspan="2" class="p1-val">' + esc(val("meter1")) + '</td>') + '</tr>' +
 
-          '<tr class="p1-mr3"><td rowspan="2" class="p1-item-name">' + lbl("금형실", null, "p1-lines") + '<span class="p1-sub p1-word2">측온도</span>' + p1Sub("sl.moldTemp") + '</td>' +
-            '<td class="p1-bg-yellow">' + lbl("상금형", "sl.upperMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("moldTempUpper"))) + '</td>' +
-            '<td rowspan="2">' + methodHtmlP1(val("moldTempMethod")) + '</td>' +
-            '<td colspan="2" class="p1-val">' + esc(val("meter2")) + '</td></tr>' +
-          '<tr class="p1-mr4"><td class="p1-bg-cyan">' + lbl("하금형", "sl.lowerMold") + '</td><td class="p1-val">' + esc(fmtTemp(val("moldTempLower"))) + '</td>' +
-            '<td colspan="2" class="p1-val">' + esc(val("meter3")) + '</td></tr>' +
+          '<tr class="p1-mr3"><td rowspan="2" class="p1-item-name">' + lbl("금형실", null, "p1-lines", "p1:moldTempName") + spLeaf("p1:moldTempWord", '<span class="p1-sub p1-word2">측온도</span>') + p1Sub("sl.moldTemp") + '</td>' +
+            '<td class="p1-bg-yellow">' + lbl("상금형", "sl.upperMold", null, "p1:upperMold2") + '</td>' + spLeaf("p1:moldTempUpper", '<td class="p1-val">' + esc(fmtTemp(val("moldTempUpper"))) + '</td>') +
+            '<td rowspan="2">' + methodHtmlP1(val("moldTempMethod"), "p1:moldTempMethod") + '</td>' +
+            spLeaf("p1:meter2", '<td colspan="2" class="p1-val">' + esc(val("meter2")) + '</td>') + '</tr>' +
+          '<tr class="p1-mr4"><td class="p1-bg-cyan">' + lbl("하금형", "sl.lowerMold", null, "p1:lowerMold2") + '</td>' + spLeaf("p1:moldTempLower", '<td class="p1-val">' + esc(fmtTemp(val("moldTempLower"))) + '</td>') +
+            spLeaf("p1:meter3", '<td colspan="2" class="p1-val">' + esc(val("meter3")) + '</td>') + '</tr>' +
 
-          '<tr class="p1-mr5"><td colspan="2" class="p1-item-name">' + lbl("챔버온도") + '</td><td class="p1-val">' + esc(fmtTemp(val("chamberTemp"))) + '</td><td>' + methodHtmlP1(val("chamberMethod")) + '</td>' +
-            '<td>' + lbl("차지시간") + '</td><td colspan="2" class="p1-val">' + esc(fmtSeconds(val("chargeTime"))) + '</td><td>' + methodHtmlP1(val("chargeMethod")) + '</td></tr>' +
+          '<tr class="p1-mr5"><td colspan="2" class="p1-item-name">' + lbl("챔버온도", null, null, "p1:chamberName") + '</td>' + spLeaf("p1:chamberTemp", '<td class="p1-val">' + esc(fmtTemp(val("chamberTemp"))) + '</td>') + '<td>' + methodHtmlP1(val("chamberMethod"), "p1:chamberMethod") + '</td>' +
+            '<td>' + lbl("차지시간", null, null, "p1:chargeLabel") + '</td>' + spLeaf("p1:chargeTime", '<td colspan="2" class="p1-val">' + esc(fmtSeconds(val("chargeTime"))) + '</td>') + '<td>' + methodHtmlP1(val("chargeMethod"), "p1:chargeMethod") + '</td></tr>' +
 
-          '<tr class="p1-mr6"><td colspan="2" class="p1-item-name">' + lbl("스크류온도") + '</td><td class="p1-val">' + esc(fmtTemp(val("sprueTemp"))) + '</td><td>' + methodHtmlP1(val("sprueMethod")) + '</td>' +
-            '<td>' + lbl("사출시간") + '</td><td colspan="2" class="p1-val">' + esc(fmtInjTime(val("injectionTime"))) + '</td><td>' + methodHtmlP1(val("injectionTimeMethod")) + '</td></tr>' +
+          '<tr class="p1-mr6"><td colspan="2" class="p1-item-name">' + lbl("스크류온도", null, null, "p1:sprueName") + '</td>' + spLeaf("p1:sprueTemp", '<td class="p1-val">' + esc(fmtTemp(val("sprueTemp"))) + '</td>') + '<td>' + methodHtmlP1(val("sprueMethod"), "p1:sprueMethod") + '</td>' +
+            '<td>' + lbl("사출시간", null, null, "p1:injTimeLabel") + '</td>' + spLeaf("p1:injectionTime", '<td colspan="2" class="p1-val">' + esc(fmtInjTime(val("injectionTime"))) + '</td>') + '<td>' + methodHtmlP1(val("injectionTimeMethod"), "p1:injectionTimeMethod") + '</td></tr>' +
 
-          '<tr class="p1-mr7"><td colspan="2" class="p1-item-name">' + lbl("가황시간", "sl.cureTime") + '</td><td class="p1-val">' + esc(fmtCure(val("cureTime"))) + '</td><td>' + methodHtmlP1(val("cureMethod")) + '</td>' +
-            '<td>' + lbl("사출 1차") + '</td><td class="p1-val">' + esc(val("inj1a")) + '</td><td class="p1-val">' + esc(val("inj1b")) + '</td><td rowspan="3" class="p1-val"></td></tr>' +
+          '<tr class="p1-mr7"><td colspan="2" class="p1-item-name">' + lbl("가황시간", "sl.cureTime", null, "p1:cureName") + '</td>' + spLeaf("p1:cureTime", '<td class="p1-val">' + esc(fmtCure(val("cureTime"))) + '</td>') + '<td>' + methodHtmlP1(val("cureMethod"), "p1:cureMethod") + '</td>' +
+            '<td>' + lbl("사출 1차", null, null, "p1:inj1Label") + '</td>' + spLeaf("p1:inj1a", '<td class="p1-val">' + esc(val("inj1a")) + '</td>') + spLeaf("p1:inj1b", '<td class="p1-val">' + esc(val("inj1b")) + '</td>') + '<td rowspan="3" class="p1-val"></td></tr>' +
 
-          '<tr class="p1-mr8"><td colspan="2" class="p1-item-name">' + lbl("사출메인압력(kgf/㎠)", "sl.injPressure") + '</td><td class="p1-val">' + esc(fmtPressure(val("injectionPressure"))) + '</td><td>' + methodHtmlP1(val("injectionPressureMethod")) + '</td>' +
-            '<td>' + lbl("사출 2차") + '</td><td class="p1-val">' + esc(val("inj2a")) + '</td><td class="p1-val">' + esc(val("inj2b")) + '</td></tr>' +
+          '<tr class="p1-mr8"><td colspan="2" class="p1-item-name">' + lbl("사출메인압력(kgf/㎠)", "sl.injPressure", null, "p1:injPressureName") + '</td>' + spLeaf("p1:injectionPressure", '<td class="p1-val">' + esc(fmtPressure(val("injectionPressure"))) + '</td>') + '<td>' + methodHtmlP1(val("injectionPressureMethod"), "p1:injectionPressureMethod") + '</td>' +
+            '<td>' + lbl("사출 2차", null, null, "p1:inj2Label") + '</td>' + spLeaf("p1:inj2a", '<td class="p1-val">' + esc(val("inj2a")) + '</td>') + spLeaf("p1:inj2b", '<td class="p1-val">' + esc(val("inj2b")) + '</td>') + '</tr>' +
 
-          '<tr class="p1-mr9"><td colspan="2" class="p1-item-name">' + lbl("금형개방시간", "sl.moldOpenTime") + '</td><td class="p1-val">' + esc(val("moldOpenTime")) + '</td><td>' + methodHtmlP1(val("moldOpenMethod")) + '</td>' +
-            '<td>' + lbl("사출 3차") + '</td><td class="p1-val">' + esc(val("inj3a")) + '</td><td class="p1-val">' + esc(val("inj3b")) + '</td></tr>' +
+          '<tr class="p1-mr9"><td colspan="2" class="p1-item-name">' + lbl("금형개방시간", "sl.moldOpenTime", null, "p1:moldOpenName") + '</td>' + spLeaf("p1:moldOpenTime", '<td class="p1-val">' + esc(val("moldOpenTime")) + '</td>') + '<td>' + methodHtmlP1(val("moldOpenMethod"), "p1:moldOpenMethod") + '</td>' +
+            '<td>' + lbl("사출 3차", null, null, "p1:inj3Label") + '</td>' + spLeaf("p1:inj3a", '<td class="p1-val">' + esc(val("inj3a")) + '</td>') + spLeaf("p1:inj3b", '<td class="p1-val">' + esc(val("inj3b")) + '</td>') + '</tr>' +
 
-          '<tr class="p1-mr10"><td colspan="4" class="p1-val"></td><td>' + lbl("사출중 가스빼기") + '</td><td colspan="2" class="p1-val">' + esc(val("gasVent")) + '</td><td class="p1-val"></td></tr>' +
-          '<tr class="p1-mr11"><td colspan="4" class="p1-val"></td><td>' + lbl("노즐") + '</td><td colspan="2" class="p1-val">' + esc((function () { var nz = val("nozzle"); return nz ? (/^[ΦφøØ]/.test(nz) ? nz : "Φ " + nz) : "Φ"; })()) + '</td><td class="p1-val"></td></tr>' +
+          '<tr class="p1-mr10"><td colspan="4" class="p1-val"></td><td>' + lbl("사출중 가스빼기", null, null, "p1:gasVentLabel") + '</td>' + spLeaf("p1:gasVent", '<td colspan="2" class="p1-val">' + esc(val("gasVent")) + '</td>') + '<td class="p1-val"></td></tr>' +
+          '<tr class="p1-mr11"><td colspan="4" class="p1-val"></td><td>' + lbl("노즐", null, null, "p1:nozzleLabel") + '</td>' + spLeaf("p1:nozzle", '<td colspan="2" class="p1-val">' + esc((function () { var nz = val("nozzle"); return nz ? (/^[ΦφøØ]/.test(nz) ? nz : "Φ " + nz) : "Φ"; })()) + '</td>') + '<td class="p1-val"></td></tr>' +
         '</tbody></table>' +
       '</div>' +
-      '<div class="p1-photos">' + photoCell("금형사진", moldPhotoUrl, true) + photoCell("제품사진", productPhotoUrl, false) + '</div>' +
+      '<div class="p1-photos">' + photoCell("금형사진", moldPhotoUrl, true, "p1:moldPhotoLabel") + photoCell("제품사진", productPhotoUrl, false, "p1:productPhotoLabel") + '</div>' +
     '</div>';
 
     /* ── Bottom: 자주검사표준 · safety worker · 이상조치 · 중요항목/주의사항 ── */
     h += '<div class="p1-bottom">' +
-      '<div class="p1-selfstrip">' + vstack("자주검사표준") + '</div>' +
+      '<div class="p1-selfstrip">' + vstack("자주검사표준", null, "p1:selfInspectStrip") + '</div>' +
       '<table class="p1-insp"><colgroup><col style="width:10.6%"><col style="width:20%"><col style="width:16%"><col style="width:16%"><col style="width:16%"><col style="width:21.4%"></colgroup><tbody>' +
-        '<tr class="p1-insp-head"><td>NO</td><td>' + lbl("항 목") + '</td><td>' + lbl("조건 및 규격") + '</td><td>' + lbl("확인방법") + '</td><td>' + lbl("주 기") + '</td><td>' + lbl("준수 방안") + '</td></tr>' +
+        '<tr class="p1-insp-head"><td>NO</td><td>' + lbl("항 목", null, null, "p1:inspHeadItem") + '</td><td>' + lbl("조건 및 규격", null, null, "p1:inspHeadSpec") + '</td><td>' + lbl("확인방법", null, null, "p1:inspHeadMethod") + '</td><td>' + lbl("주 기", null, null, "p1:inspHeadCycle") + '</td><td>' + lbl("준수 방안", null, null, "p1:inspHeadAction") + '</td></tr>' +
         [1, 2, 3, 4].map(function (n) {
           return '<tr class="p1-insp-row"><td class="p1-insp-no">' + n + '</td>' +
-            '<td class="p1-val">' + esc(val("insp" + n + "Item")) + '</td>' +
-            '<td class="p1-val">' + esc(val("insp" + n + "Spec")) + '</td>' +
-            '<td class="p1-val">' + esc(val("insp" + n + "Method")) + '</td>' +
-            '<td class="p1-val">' + esc(val("insp" + n + "Cycle")) + '</td>' +
-            '<td class="p1-val">' + esc(val("insp" + n + "Action")) + '</td></tr>';
+            spLeaf("p1:insp" + n + "Item", '<td class="p1-val">' + esc(val("insp" + n + "Item")) + '</td>') +
+            spLeaf("p1:insp" + n + "Spec", '<td class="p1-val">' + esc(val("insp" + n + "Spec")) + '</td>') +
+            spLeaf("p1:insp" + n + "Method", '<td class="p1-val">' + esc(val("insp" + n + "Method")) + '</td>') +
+            spLeaf("p1:insp" + n + "Cycle", '<td class="p1-val">' + esc(val("insp" + n + "Cycle")) + '</td>') +
+            spLeaf("p1:insp" + n + "Action", '<td class="p1-val">' + esc(val("insp" + n + "Action")) + '</td>') + '</tr>';
         }).join("") +
       '</tbody></table>' +
       '<div class="p1-safety">' +
-        '<div class="p1-tag p1-tag1"><span>해당없</span><i></i></div>' +
-        '<div class="p1-tag p1-tag2"><span>해당없</span><i></i></div>' +
-        '<div class="p1-tag p1-tag3"><span>해당없</span><i></i></div>' +
+        '<div class="p1-tag p1-tag1">' + spLeaf("p1:tag1", '<span>해당없</span>') + '<i></i></div>' +
+        '<div class="p1-tag p1-tag2">' + spLeaf("p1:tag2", '<span>해당없</span>') + '<i></i></div>' +
+        '<div class="p1-tag p1-tag3">' + spLeaf("p1:tag3", '<span>해당없</span>') + '<i></i></div>' +
         '<img class="p1-worker" src="' + (window.__SAFETY_WORKER_DATA__ || "").replace(/NaN/g, "&#78;aN") + '" alt="">' +
-        '<div class="p1-warning">작업공정에서 화상의 위험이 있음 필히 장갑을 작용하고 작업을 할것 특히 하절기에 반팔착용 작업을 할경우 화상의 위험이 높아</div>' +
+        spLeaf("p1:warningText", '<div class="p1-warning">작업공정에서 화상의 위험이 있음 필히 장갑을 작용하고 작업을 할것 특히 하절기에 반팔착용 작업을 할경우 화상의 위험이 높아</div>') +
       '</div>' +
-      '<div class="p1-abnormal"><div class="p1-abnormal-head">이 상 조 치</div><div class="p1-abnormal-body">' + nl2br(val("abnormal")) + '</div></div>' +
-      '<div class="p1-important-strip"><span class="p1-imp-col">' + vstack("중요항목") + '</span><span class="p1-imp-slash">/</span><span class="p1-imp-col">' + vstack("주의사항") + '</span>' + (p1SubText("sl.important") ? '<span class="p1-imp-latin" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.important")) + '</span>' : '') + '</div>' +
-      '<div class="p1-important-note">' + nl2br(val("important")) + '</div>' +
+      '<div class="p1-abnormal">' + spLeaf("p1:abnormalHead", '<div class="p1-abnormal-head">이 상 조 치</div>') + spLeaf("p1:abnormalBody", '<div class="p1-abnormal-body">' + nl2br(val("abnormal")) + '</div>') + '</div>' +
+      '<div class="p1-important-strip"><span class="p1-imp-col">' + vstack("중요항목", null, "p1:impStrip1") + '</span><span class="p1-imp-slash">/</span><span class="p1-imp-col">' + vstack("주의사항", null, "p1:impStrip2") + '</span>' + (p1SubText("sl.important") ? '<span class="p1-imp-latin" lang="' + attr(uiLang) + '" dir="auto">' + esc(p1SubText("sl.important")) + '</span>' : '') + '</div>' +
+      spLeaf("p1:importantNote", '<div class="p1-important-note">' + nl2br(val("important")) + '</div>') +
     '</div>';
 
     if (uiLang !== "ko") {
@@ -3927,6 +4353,7 @@
           '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
         '<div class="std-actions no-print">' +
           refreshBtnHtml() +
+          sheetEditToggleHtml("p1") +
           (ctx.is2520431 ? '<button type="button" class="btn btn-ghost" id="std-orig-btn" data-action="std-toggle-original" aria-label="' + attr(biText(st.showOriginal ? "std.showFormAria" : "std.originalPhotoAria")) + '">' + esc(biText(st.showOriginal ? "std.showForm" : "std.originalPhoto")) + '</button>' : '') +
           '<button type="button" class="btn btn-ghost" data-action="std-zoom" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
           printSplitBtnHtml("std-print-btn std-print-btn-p1", "p1") +
@@ -3936,7 +4363,16 @@
       '</section></main>';
 
     var sheetEl = $("#print-sheet");
-    sheetEl.addEventListener("click", function () { openStdZoom(); });
+    sheetEl.addEventListener("click", function (e) {
+      /* Owner 편집 모드 ON — tapping a tagged cell opens its cell editor;
+         otherwise the sheet tap opens the zoom overlay exactly as before. */
+      if (sheetEditTagOn()) {
+        var c = (e && e.target && e.target.closest) ? e.target.closest("[data-cell-key]") : null;
+        if (c) { openSheetCellEditor("p1", c.getAttribute("data-cell-key")); return; }
+        return;
+      }
+      openStdZoom();
+    });
     sheetEl.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openStdZoom(); } });
     /* Inline preview is a fixed 100% A4 fit (no zoom toolbar, no inline
        pinch) — zoom + print live in the full-screen overlay. */
@@ -3944,6 +4380,19 @@
     applyStdZoom("inline");
   }
 
+  /* Owner 편집 모드 — in the zoom overlay a tap on a tagged cell opens the
+     cell editor (edit OFF → the overlay behaves exactly as before). */
+  function bindSheetEditOverlayTap(sheet) {
+    var sc = $("#a4-scroll-overlay");
+    if (!sc || !sc.addEventListener) return;
+    sc.addEventListener("click", function (e) {
+      if (!sheetEditTagOn()) return;
+      var c = (e && e.target && e.target.closest) ? e.target.closest("[data-cell-key]") : null;
+      if (!c) return;
+      if (e.stopPropagation) e.stopPropagation();
+      openSheetCellEditor(sheet, c.getAttribute("data-cell-key"));
+    });
+  }
   function openStdZoom() {
     var st = state.standard;
     var ctx = standardContext(st.id, st.machine || 0);
@@ -3970,6 +4419,7 @@
       '</div></div>';
     var bd = $("#std-zoom");
     bindZoomBackdropClose(bd);
+    bindSheetEditOverlayTap("p1");
     bindStdZoomButtons();
     bindA4Zoom("overlay");
     applyStdZoom("overlay");
@@ -4006,6 +4456,7 @@
       '</div></div>';
     var bd = $("#std-zoom");
     bindZoomBackdropClose(bd);
+    bindSheetEditOverlayTap("p2");
     /* re-render the overlay body if the year/month/machine selector changes
        while the P2 overlay is closed — here it is a static badge only */
     bindStdZoomButtons();
@@ -4474,7 +4925,7 @@
   }
 
   /* ── backup export / import ───────────────────────────────────── */
-  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:", "label_patch:"];
+  var BACKUP_PREFIXES = ["item_patch:", "std_patch:", "cond_patch:", "check_patch:", "check_ym:", "check_machine:", "user_items:", "inj_ps_patch:", "label_patch:", "sheet_patch:"];
 
   function exportBackup() {
     if (!authIsUnlocked()) { openDataCenter(); return; }
@@ -6070,6 +6521,39 @@
     var ym = eff.ym;
     var stdBlocks = eff.blocks;
 
+    /* v12 (#12395/#12403) — Owner-only Sheet Cell Editor hooks (체크시트 P2).
+       tagOn is true only while the Owner has ✏️ 편집 ON; with no saved patch
+       the HTML is byte-for-byte the same as before. */
+    var p2TagOn = sheetEditTagOn();
+    var p2Patches = sheetPatchMerged(check.id, "p2");
+    var p2Data = function (key) {
+      var out = "";
+      if (p2TagOn) out += ' data-cell-key="' + attr(key) + '"';
+      out += sheetStyleAttr(p2Patches[key]);
+      return out;
+    };
+    var p2Txt = function (key, original) { return sheetTextHtml(sheetPatchedText(p2Patches[key], original)); };
+    var p2Leaf = function (key, html) {
+      var e = p2Patches[key] || null;
+      if (!p2TagOn && !e) return html;
+      var gt = html.indexOf(">");
+      if (gt < 0) return html;
+      var open = html.slice(0, gt), rest = html.slice(gt + 1);
+      var attrs = (p2TagOn ? ' data-cell-key="' + attr(key) + '"' : "") + sheetStyleAttr(e);
+      if (e && Object.prototype.hasOwnProperty.call(e, "text")) {
+        var close = html.lastIndexOf("</");
+        if (close > gt) return open + attrs + ">" + sheetTextHtml(String(e.text == null ? "" : e.text)) + html.slice(close);
+      }
+      return open + attrs + ">" + rest;
+    };
+    var p2VStack = function (key, text) {
+      var t = sheetPatchedText(p2Patches[key], text);
+      var chars = String(t == null ? "" : t).replace(/\s+/g, "").split("");
+      return '<span class="v-stack ' + (key ? p2Data(key) : "") + '">' + chars.map(function (ch) {
+        return '<span class="v-ch">' + esc(ch) + '</span>';
+      }).join("") + '</span>';
+    };
+
     /* Steering 2026-12-24 #8536: the rendered Page 2 follows the reference
        PDF layout exactly - ONLY the 6 main rows (1-6, each with 초/중/종).
        Rows after 1..6 (run-in-rubber, hardness, DIM'S, etc.) stay untouched in
@@ -6097,21 +6581,21 @@
       return esc(ko) + (sub ? '<span class="p2-ksub" lang="' + attr(uiLang) + '" dir="auto">' + esc(sub) + '</span>' : '');
     };
     /* Header: title · legend · info · approval */
-    h += '<div class="p2-titlebox"><div class="p2-titleline"><span class="p2-year">' + esc(ym) + '</span><span class="p2-title">월 공정 자주 검사 체크 시트</span></div>' +
+    h += '<div class="p2-titlebox"><div class="p2-titleline"><span class="p2-year">' + esc(ym) + '</span>' + p2Leaf("p2:title", '<span class="p2-title">월 공정 자주 검사 체크 시트</span>') + '</div>' +
       (p2Sub("cs.title") ? '<div class="p2-subtitle" lang="' + attr(uiLang) + '" dir="auto">' + esc(p2Sub("cs.title")) + '</div>' : '') + '</div>';
-    h += '<div class="p2-legend-strip"><span>범</span><span>례</span></div>';
+    h += p2Leaf("p2:legendStrip", '<div class="p2-legend-strip"><span>범</span><span>례</span></div>');
     h += '<table class="p2-legend"><colgroup><col style="width:30%"><col style="width:70%"></colgroup><tbody>' +
-      '<tr><td>구분</td><td>시작시간</td></tr>' +
-      '<tr><td>초품</td><td>08:20~</td></tr>' +
-      '<tr><td>중품</td><td>13:20~</td></tr>' +
-      '<tr><td>종품</td><td>19:20~</td></tr></tbody></table>';
+      '<tr>' + p2Leaf("p2:legendH1", '<td>구분</td>') + p2Leaf("p2:legendH2", '<td>시작시간</td>') + '</tr>' +
+      '<tr>' + p2Leaf("p2:legendR1a", '<td>초품</td>') + p2Leaf("p2:legendR1b", '<td>08:20~</td>') + '</tr>' +
+      '<tr>' + p2Leaf("p2:legendR2a", '<td>중품</td>') + p2Leaf("p2:legendR2b", '<td>13:20~</td>') + '</tr>' +
+      '<tr>' + p2Leaf("p2:legendR3a", '<td>종품</td>') + p2Leaf("p2:legendR3b", '<td>19:20~</td>') + '</tr></tbody></table>';
     h += '<table class="p2-info"><colgroup><col style="width:32.8%"><col style="width:67.2%"></colgroup><tbody>' +
-      '<tr><td class="k">' + p2InfoLabel("차종", "sl.car") + '</td><td class="v">' + esc(car) + '</td></tr>' +
-      '<tr><td class="k">' + p2InfoLabel("품번", "sl.code") + '</td><td class="v">' + esc(code) + '</td></tr>' +
-      '<tr><td class="k">' + p2InfoLabel("품명", "sl.name") + '</td><td class="v">' + esc(name) + '</td></tr>' +
-      '<tr><td class="k">' + p2InfoLabel("설비명", "sl.equipment") + '</td><td class="v">' + esc(equipment) + '</td></tr></tbody></table>';
+      '<tr>' + p2Leaf("p2:carLabel", '<td class="k">' + p2InfoLabel("차종", "sl.car") + '</td>') + p2Leaf("p2:carVal", '<td class="v">' + esc(car) + '</td>') + '</tr>' +
+      '<tr>' + p2Leaf("p2:codeLabel", '<td class="k">' + p2InfoLabel("품번", "sl.code") + '</td>') + p2Leaf("p2:codeVal", '<td class="v">' + esc(code) + '</td>') + '</tr>' +
+      '<tr>' + p2Leaf("p2:nameLabel", '<td class="k">' + p2InfoLabel("품명", "sl.name") + '</td>') + p2Leaf("p2:nameVal", '<td class="v">' + esc(name) + '</td>') + '</tr>' +
+      '<tr>' + p2Leaf("p2:equipLabel", '<td class="k">' + p2InfoLabel("설비명", "sl.equipment") + '</td>') + p2Leaf("p2:equipVal", '<td class="v">' + esc(equipment) + '</td>') + '</tr></tbody></table>';
     h += '<table class="p2-sign"><colgroup><col style="width:33.33%"><col style="width:33.33%"><col style="width:33.34%"></colgroup><tbody>' +
-      '<tr><td>담당</td><td>검토</td><td>승인</td></tr><tr><td></td><td></td><td></td></tr></tbody></table>';
+      '<tr>' + p2Leaf("p2:sign1", '<td>담당</td>') + p2Leaf("p2:sign2", '<td>검토</td>') + p2Leaf("p2:sign3", '<td>승인</td>') + '</tr><tr><td></td><td></td><td></td></tr></tbody></table>';
 
     /* Main 31-day grid */
     h += '<table class="chk-table" id="p2-main"><colgroup>' +
@@ -6119,7 +6603,7 @@
       '<col style="width:4.436%"><col style="width:5.347%"><col style="width:2.095%">';
     for (var dc = 0; dc < 31; dc++) h += '<col style="width:2.111%">';
     h += '</colgroup><tbody>';
-    h += '<tr class="p2-thead" style="height:' + p2RowH(6.47) + '"><td colspan="2">구분</td><td>점검항목</td><td>규 격</td><td>점검방법</td><td>점검주기</td><td></td>' + dayHead + '</tr>';
+    h += '<tr class="p2-thead" style="height:' + p2RowH(6.47) + '">' + p2Leaf("p2:headGroup", '<td colspan="2">구분</td>') + p2Leaf("p2:headItem", '<td>점검항목</td>') + p2Leaf("p2:headSpec", '<td>규 격</td>') + p2Leaf("p2:headMethod", '<td>점검방법</td>') + p2Leaf("p2:headCycle", '<td>점검주기</td>') + '<td></td>' + dayHead + '</tr>';
 
     var dayCells = function (vals) {
       var out = "";
@@ -6132,7 +6616,8 @@
       }
       return out;
     };
-    var addGroup = function (label, blocksToRender) {
+    var blockNo = 0, subNo = 0;
+    var addGroup = function (label, blocksToRender, groupKey) {
       var total = 0;
       blocksToRender.forEach(function (b) { total += b.rows.length; });
       var first = true;
@@ -6142,25 +6627,28 @@
            selected language (and always for row 6 외관검사), so checking
            b.sub blanked every 점검항목 under uiLang === "ko". */
         var isStd = !!b.ko;
+        blockNo++;
+        var bk = "p2:item" + blockNo, sk = "p2:spec" + blockNo, mk = "p2:method" + blockNo, ck = "p2:cycle" + blockNo;
         b.rows.forEach(function (rr, idx) {
           var tr = '<tr class="p2-r" style="height:' + p2RowH(subPct) + '">';
-          if (first) tr += '<td rowspan="' + total + '" class="p2-group">' + vStack(label) + '</td>';
+          if (first) tr += '<td rowspan="' + total + '" class="p2-group">' + p2VStack(groupKey, label) + '</td>';
           first = false;
           if (idx === 0) {
             tr += '<td rowspan="' + b.rows.length + '" class="p2-no">' + esc(b.num) + '</td>';
-            if (isStd) tr += '<td rowspan="' + b.rows.length + '" class="p2-item"><span class="p2-ko">' + esc(b.ko || b.label || "") + '</span>' + (b.sub ? '<span class="p2-ensub" lang="' + attr(uiLang) + '" dir="auto">' + esc(b.sub) + '</span>' : '') + '</td>';
-            else tr += '<td rowspan="' + b.rows.length + '" class="p2-item"><span class="p2-ko">' + esc(b.label || b.ko || "") + '</span></td>';
-            tr += '<td rowspan="' + b.rows.length + '" class="p2-spec">' + esc(b.spec || "") + '</td>';
-            tr += '<td rowspan="' + b.rows.length + '" class="p2-method">' + esc(b.method || "") + '</td>';
-            tr += '<td rowspan="' + b.rows.length + '" class="p2-cycle">' + esc(b.cycle || "") + '</td>';
+            if (isStd) tr += '<td rowspan="' + b.rows.length + '" class="p2-item">' + p2Leaf(bk, '<span class="p2-ko">' + esc(b.ko || b.label || "") + '</span>') + (b.sub ? '<span class="p2-ensub" lang="' + attr(uiLang) + '" dir="auto">' + esc(b.sub) + '</span>' : '') + '</td>';
+            else tr += '<td rowspan="' + b.rows.length + '" class="p2-item">' + p2Leaf(bk, '<span class="p2-ko">' + esc(b.label || b.ko || "") + '</span>') + '</td>';
+            tr += p2Leaf(sk, '<td rowspan="' + b.rows.length + '" class="p2-spec">' + esc(b.spec || "") + '</td>');
+            tr += p2Leaf(mk, '<td rowspan="' + b.rows.length + '" class="p2-method">' + esc(b.method || "") + '</td>');
+            tr += p2Leaf(ck, '<td rowspan="' + b.rows.length + '" class="p2-cycle">' + esc(b.cycle || "") + '</td>');
           }
-          tr += '<td class="p2-sub">' + esc(rr.sub || "") + '</td>' + dayCells(rr.dvals || []) + '</tr>';
+          subNo++;
+          tr += p2Leaf("p2:sub" + subNo, '<td class="p2-sub">' + esc(rr.sub || "") + '</td>') + dayCells(rr.dvals || []) + '</tr>';
           h += tr;
         });
       });
     };
-    addGroup("조건관리", stdBlocks.slice(0, 4));
-    addGroup("자주검사", stdBlocks.slice(4, 6));
+    addGroup("조건관리", stdBlocks.slice(0, 4), "p2:group1");
+    addGroup("자주검사", stdBlocks.slice(4, 6), "p2:group2");
 
     /* CHECK 기호 + 점검자/관리자 */
     var noteRaw = "";
@@ -6182,16 +6670,16 @@
       var mrow = g[checkRow + 1] || [];
       for (var mdc = 0; mdc < 31; mdc++) mgrVals.push(cc(checkRow + 1, dayCol + mdc));
     }
-    h += '<tr class="p2-check1" style="height:' + p2RowH(4.85) + '"><td colspan="3" rowspan="2" class="p2-check-label">CHECK 기호</td>' +
-      '<td rowspan="2" class="p2-check-note">' + nl2br(noteRaw.trim()) + '</td>' +
-      '<td rowspan="2" class="p2-check-hwrap">' + vStack("확인") + '</td>' +
-      '<td class="p2-check-who">점검자</td><td></td>' + dayCells(inspectorVals) + '</tr>';
+    h += '<tr class="p2-check1" style="height:' + p2RowH(4.85) + '">' + p2Leaf("p2:checkLabel", '<td colspan="3" rowspan="2" class="p2-check-label">CHECK 기호</td>') +
+      p2Leaf("p2:checkNote", '<td rowspan="2" class="p2-check-note">' + nl2br(noteRaw.trim()) + '</td>') +
+      '<td rowspan="2" class="p2-check-hwrap">' + p2VStack("p2:checkConfirm", "확인") + '</td>' +
+      p2Leaf("p2:checkInspector", '<td class="p2-check-who">점검자</td>') + '<td></td>' + dayCells(inspectorVals) + '</tr>';
     var mgrGroup = function (a, b) {
       var vals = [];
       for (var k = a; k <= b; k++) if (mgrVals[k]) vals.push(mgrVals[k]);
       return vals.join(" ");
     };
-    h += '<tr class="p2-check2" style="height:' + p2RowH(8.30) + '"><td class="p2-check-who">관리자</td>' +
+    h += '<tr class="p2-check2" style="height:' + p2RowH(8.30) + '">' + p2Leaf("p2:checkManager", '<td class="p2-check-who">관리자</td>') +
       '<td colspan="8">' + esc(mgrGroup(0, 6)) + '</td><td colspan="7">' + esc(mgrGroup(7, 13)) + '</td>' +
       '<td colspan="7">' + esc(mgrGroup(14, 20)) + '</td><td colspan="7">' + esc(mgrGroup(21, 27)) + '</td>' +
       '<td colspan="3">' + esc(mgrGroup(28, 30)) + '</td></tr>';
@@ -6199,17 +6687,17 @@
 
     /* Bottom: rules + problem/action table; footer */
     h += '<div class="p2-bottom"><div class="p2-rules">' +
-      '<p>1.점검주기는 초,중,종품에 따라 실시한다.</p>' +
-      '<p>2.작업자는 검사대상제품을 검사대기BOX에 보관검서토록한다</p>' +
-      '<p>3.문제발생시 담당에게 필히 연락하고 조치 결과는 문제점조치사항란에 기록관리한다.</p>' +
-      '<p>4.작업자는 검사항목에 준하여 검사을 하고 흑색볼펜으로 싸인한다</p>' +
-      '<p>5.공정순회담당자는 매일2회 항목에 준하여 검사유,무를 점검하여야 하며 관리자는 주간단위로 점검 확인한다.</p>' +
+      p2Leaf("p2:rule1", '<p>1.점검주기는 초,중,종품에 따라 실시한다.</p>') +
+      p2Leaf("p2:rule2", '<p>2.작업자는 검사대상제품을 검사대기BOX에 보관검서토록한다</p>') +
+      p2Leaf("p2:rule3", '<p>3.문제발생시 담당에게 필히 연락하고 조치 결과는 문제점조치사항란에 기록관리한다.</p>') +
+      p2Leaf("p2:rule4", '<p>4.작업자는 검사항목에 준하여 검사을 하고 흑색볼펜으로 싸인한다</p>') +
+      p2Leaf("p2:rule5", '<p>5.공정순회담당자는 매일2회 항목에 준하여 검사유,무를 점검하여야 하며 관리자는 주간단위로 점검 확인한다.</p>') +
       '</div><table class="p2-issues"><colgroup><col style="width:4.5%"><col style="width:28.6%"><col style="width:47.5%"><col style="width:19.4%"></colgroup><tbody>' +
-      '<tr class="p2-issue-head"><td>NO</td><td>문제점</td><td>조치 사항</td><td>조치 일자</td></tr>' +
+      '<tr class="p2-issue-head"><td>NO</td>' + p2Leaf("p2:issueH1", '<td>문제점</td>') + p2Leaf("p2:issueH2", '<td>조치 사항</td>') + p2Leaf("p2:issueH3", '<td>조치 일자</td>') + '</tr>' +
       '<tr><td></td><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td><td></td></tr>' +
       '<tr><td></td><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td><td></td></tr>' +
       '</tbody></table></div>';
-    h += '<div class="p2-footer">신성산업㈜</div>';
+    h += p2Leaf("p2:footer", '<div class="p2-footer">신성산업㈜</div>');
     h += '</div>';
     return h;
   }
@@ -6274,6 +6762,7 @@
           '<p>' + esc(ctx.item.code) + (clean(ctx.item.name) ? '<span class="nm"> · ' + esc(clean(ctx.item.name)) + '</span>' : '') + '</p></div></div>' +
         '<div class="std-actions no-print">' +
           refreshBtnHtml() +
+          sheetEditToggleHtml("p2") +
           '<button type="button" class="btn btn-ghost" data-action="chk-zoom-view" aria-label="' + attr(biText("std.zoomAria")) + '">' + bi("std.zoomView") + '</button>' +
           '<button type="button" class="std-print-btn std-print-btn-p2" data-action="std-print" aria-label="' + attr(biText("std.printP2")) + '" title="' + attr(K("std.printP2")) + '"><span class="printer-tile">' + PRINTER_ICON_SVG + '</span><span class="txt">' + bi("std.printP2") + '</span></button>' +
         '</div>' +
@@ -6289,7 +6778,14 @@
     bindCheckYMSelects(app);
     var chkSheetEl = $("#print-sheet");
     if (chkSheetEl && chkSheetEl.addEventListener) {
-      chkSheetEl.addEventListener("click", function () { openChkZoom(); });
+      chkSheetEl.addEventListener("click", function (e) {
+        if (sheetEditTagOn()) {
+          var c = (e && e.target && e.target.closest) ? e.target.closest("[data-cell-key]") : null;
+          if (c) { openSheetCellEditor("p2", c.getAttribute("data-cell-key")); return; }
+          return;
+        }
+        openChkZoom();
+      });
       chkSheetEl.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openChkZoom(); } });
     }
   }
@@ -6901,6 +7397,7 @@
           actionEl.innerHTML = (wasOpen ? "▾ " : "▴ ") + bi(wasOpen ? "lbl.open" : "lbl.close");
         })();
         break;
+      case "sheet-edit-toggle": toggleSheetEditMode(); break;
       case "labels-save": saveLabelEdits(); break;
       case "labels-reset":
         if (!authIsOwner()) { toast(biText("auth.ownerOnly")); break; }
@@ -7060,6 +7557,7 @@
      ═══════════════════════════════════════════════════════════════ */
   function render() {
     closeZoom();
+    if (!authIsOwner()) state.sheetEdit.on = false;
     switch (state.view) {
       case "home": renderHome(); break;
       case "detail": renderDetail(); break;
@@ -7195,11 +7693,14 @@
     overlay.id = "intro-splash";
     overlay.className = "intro-splash";
     overlay.setAttribute("role", "presentation");
+    /* #12433 (IMG_8197) — "Ei lekha gula bad diye den": the intro splash
+       action buttons are sleek ICON-ONLY circles (🔊/🔇 sound, ✕ skip) —
+       zero visible text; aria-label + title keep them accessible. */
     overlay.innerHTML = '<img id="intro-art" class="intro-art" src="' + attr(introArtSrc()) + '" alt="" aria-hidden="true" draggable="false">' +
       '<div class="intro-actions">' +
-      (aSrc ? '<button type="button" id="intro-sound" class="intro-sound" aria-label="' + attr(biText("intro.sound")) + '" aria-pressed="false">' +
-        '<span class="intro-sound-ico" aria-hidden="true">🔊</span><span class="intro-sound-txt">' + esc(introSoundLabel()) + '</span></button>' : '') +
-      '<button type="button" id="intro-skip" class="intro-skip" aria-label="' + attr(biText("intro.skip")) + '">✕ ' + esc(introSkipLabel()) + '</button>' +
+      (aSrc ? '<button type="button" id="intro-sound" class="intro-sound" aria-label="' + attr(introSoundLabel()) + '" title="' + attr(introSoundLabel()) + '" aria-pressed="false">' +
+        '<span class="intro-sound-ico" aria-hidden="true">🔊</span></button>' : '') +
+      '<button type="button" id="intro-skip" class="intro-skip" aria-label="' + attr(introSkipLabel()) + '" title="' + attr(introSkipLabel()) + '"><span class="intro-skip-ico" aria-hidden="true">✕</span></button>' +
       '</div>';
     host.appendChild(overlay);
     updateTopMask();
@@ -7617,6 +8118,20 @@
     resetAllCustomEdits: resetAllCustomEdits,
     labelPatchLoad: labelPatchLoad,
     labelPatchWrite: labelPatchWrite,
+    /* v12 (#12395/#12403) — Owner Sheet Cell Editor (sheet_patch:*) hooks */
+    sheetPatchKeyOf: sheetPatchKeyOf,
+    sheetPatchLoadScope: sheetPatchLoadScope,
+    sheetPatchMerged: sheetPatchMerged,
+    sheetPatchWriteScope: sheetPatchWriteScope,
+    sheetKeyDefaultScope: sheetKeyDefaultScope,
+    sheetStyleCss: sheetStyleCss,
+    sheetEditToggleHtml: sheetEditToggleHtml,
+    toggleSheetEditMode: toggleSheetEditMode,
+    openSheetCellEditor: openSheetCellEditor,
+    applySheetCellEditor: applySheetCellEditor,
+    resetSheetCell: resetSheetCell,
+    resetSheetAll: resetSheetAll,
+    sheetCellInitial: sheetCellInitial,
     labelPatch: function () { return Object.assign({}, LABEL_PATCH); },
     labelKeys: function () { return LABEL_KEYS.slice(); },
     labelPreviewText: labelPreviewText,

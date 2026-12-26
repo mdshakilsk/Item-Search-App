@@ -4,7 +4,8 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v11"; /* #12247/#12270/#12302 (v10) + v11: zoom overlay premium spacing — deeper navy backdrop rgba(6,13,24,.94)+blur (no bleed), Row 1 airy below the Dynamic Island (inset+26px), Row 2 (− 100% + 맞춤 [+ badge]) moved to the bottom thumb-zone above env(safe-area-inset-bottom), sheet centred between, 300% zoom keeps Row 1 locked (zoom-lock + containment); #12369 Page 1 가황/온도 · 금형실/측온도 equal-size bold + editor cond/injps grid bounded at 390px; #12366 iPhone status-bar solid mask #sa-top-mask (safe-area-inset-top, theme colour, off behind intro/zoom/modal) */
+var CACHE_NAME = "shinsung-pwa-v12"; /* v12 (#12395/#12403/#12433/#12445): Owner Master-PIN sheet cell editor — ✏️ 편집 pill on 성형조건표 (P1) + 체크시트 (P2) toolbars (Owner only; Public/Editor see nothing), tap any cell/label → bottom-sheet editor (내용 textarea, 적용 범위 이 품목만/전체 공통, 글자 크기 −/+, 굵게, 정렬, 글자 색, 배경 색, 이 칸 초기화 / 전체 초기화) saved to synced sheet_patch:global|item:<id>:p1|p2 (Firebase live sync + backup + pre-print pull), rendered inline + zoom overlay + @media print with !important inline styles; intro splash action buttons are icon-only circles (🔊/🔇 · ✕, aria-label+title); dark Home overscroll html.home-dark-bg (html/body #0c203f→#07162b gradient + dynamic theme-color #0c203f / #eef3ee). Also carries v10/v11: zoom overlay premium spacing, iPhone status-bar solid mask, equal-size 온도/측온도, bounded editor grid. */
+/* previous: shinsung-pwa-v11 */
 var PRECACHE = [
   "./",
   "index.html",
