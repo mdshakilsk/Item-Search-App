@@ -8388,6 +8388,7 @@
       case "save-device-name": handleSaveDeviceName(); break;
       /* sw v18 — login gate (Company ID + Password) + logout + SHIN-AI chat */
       case "gate-submit": handleGateSubmit(); break;
+      case "gate-retry": AUTH.resolved = false; AUTH.checking = true; renderGateCard(true); ensureAuthConfig(function () { renderGateCard(true); }); break;
       case "gate-sound": toggleGateSound(); break;
       case "app-logout": appLogout(); break;
       case "ai-toggle": toggleAiChat(); break;
@@ -8689,6 +8690,9 @@
     var cfg = authNormalize(AUTH.config);
     if (!cfg && (AUTH.checking || !AUTH.resolved)) return "loading";
     if (cfg && authAppLoginValid(cfg.appLogin)) return "login";
+    /* offline + no local config: the company may already have a login on Firebase,
+       so NEVER offer first-time setup here (it would overwrite the shared login) */
+    if (!cfg && typeof navigator !== "undefined" && navigator && navigator.onLine === false) return "offline";
     return "setup";
   }
   function gateCardInnerHtml(mode) {
@@ -8696,6 +8700,10 @@
     try { savedUser = window.localStorage.getItem(LOGIN_USER_KEY) || ""; } catch (e) {}
     if (mode === "loading") {
       return '<div class="gate-loading"><span class="auth-spinner" aria-hidden="true"></span><p>' + esc(biText("gate.checking")) + '</p></div>';
+    }
+    if (mode === "offline") {
+      return '<div class="gate-head"><span class="gate-badge" aria-hidden="true">📡</span><h2>' + esc(biText("gate.offlineTitle")) + '</h2><p>' + esc(biText("gate.offline")) + '</p></div>' +
+        '<button type="button" class="gate-submit" id="gate-retry" data-action="gate-retry">' + esc(biText("gate.retry")) + '</button>';
     }
     if (mode === "setup") {
       return '<div class="gate-head"><span class="gate-badge" aria-hidden="true">🔐</span><h2>' + esc(biText("gate.setupTitle")) + '</h2><p>' + esc(biText("gate.setupSub")) + '</p></div>' +
@@ -8804,6 +8812,14 @@
     GATE.timer = setTimeout(function () { GATE.timer = null; showGateCard(); }, GATE_CARD_DELAY_MS);
     renderGateCard(true);
     ensureAuthConfig(function () { renderGateCard(false); });
+    try {
+      window.addEventListener("online", function () {
+        if (GATE.el && GATE.mode === "offline") {
+          AUTH.resolved = false; AUTH.checking = true; renderGateCard(true);
+          ensureAuthConfig(function () { renderGateCard(true); });
+        }
+      });
+    } catch (eOn) {}
     updateTopMask();
     return el;
   }

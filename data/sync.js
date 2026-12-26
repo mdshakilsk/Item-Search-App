@@ -565,15 +565,33 @@
     });
   }
 
-  /* ── 3-tier auth config (only salted hashes leave this device) ───── */
+  /* ── v18 auth config (#13181 / #13223) — only salted hashes leave this device ──
+     Schema: { salt, masterHash, editHash?(legacy, kept untouched), appLogin:{salt,idHash,passHash}, updatedAt }
+     • masterHash — Owner Master PIN (4–8 digits hashed); optional when only appLogin is set
+     • appLogin — the shared Company ID + Password (SHA-256(salt + ":id:" + id) / ":pw:" + pw)
+     • legacy ownerHash is read as masterHash; legacy editHash is preserved but unused. */
   function cleanAuthConfig(o) {
     if (!o || typeof o !== "object" || Array.isArray(o)) return null;
     var salt = typeof o.salt === "string" ? o.salt : "";
-    var masterHash = typeof o.masterHash === "string" ? o.masterHash : "";
-    var editHash = typeof o.editHash === "string" ? o.editHash : "";
+    var masterHash = (typeof o.masterHash === "string" && o.masterHash) ? o.masterHash
+                   : ((typeof o.ownerHash === "string" && o.ownerHash) ? o.ownerHash : "");
     var updatedAt = Number(o.updatedAt) || 0;
-    if (!salt || !masterHash || !editHash || !updatedAt) return null;
-    return { salt: salt, masterHash: masterHash, editHash: editHash, updatedAt: updatedAt };
+    if (!updatedAt) return null;
+    var app = null;
+    if (o.appLogin && typeof o.appLogin === "object" && !Array.isArray(o.appLogin)) {
+      var as = typeof o.appLogin.salt === "string" ? o.appLogin.salt : "";
+      var ai = typeof o.appLogin.idHash === "string" ? o.appLogin.idHash : "";
+      var ap = typeof o.appLogin.passHash === "string" ? o.appLogin.passHash : "";
+      if (as.length >= 8 && ai.length === 64 && ap.length === 64) app = { salt: as, idHash: ai, passHash: ap };
+    }
+    var hasMaster = !!(salt && salt.length >= 8 && masterHash && masterHash.length === 64);
+    if (masterHash && !hasMaster) return null;
+    if (!hasMaster && !app) return null;
+    var out = { updatedAt: updatedAt };
+    if (hasMaster) { out.salt = salt; out.masterHash = masterHash; }
+    if (typeof o.editHash === "string" && o.editHash.length === 64) out.editHash = o.editHash;
+    if (app) out.appLogin = app;
+    return out;
   }
   function readAuthLocal() {
     var raw = lsGet(AUTH_LOCAL_KEY);
