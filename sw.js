@@ -4,8 +4,8 @@
    Pickle's sandboxed mini-app WebView (file:// / custom scheme) never runs it.
    Strategy: network-first for every same-origin GET, falling back to the
    cached copy when offline; navigation falls back to index.html. */
-var CACHE_NAME = "shinsung-pwa-v18"; /* v18 (#13181 / #13223 / #13226 / #13208 / #13213 / #13252 / #13385 / #13397): 30 s HD login-gate video (intro_v18.mp4, Gemini sparkles removed) + inline poster fallback + 5 s Company Login card (shared Company ID + Password in shinsung_auth_config.json → appLogin, salted SHA-256) → Home; Data Center locked only by the Owner Master PIN (4-digit Edit PIN removed); ZERO editing outside Data Center; Owner-only 접속 기록 records app_login; built-in SHIN-AI multilingual chat box (21 languages + auto-detect) with mascot button, Data-Center-only confirmed edits (chat_edit log) and optional free Gemini API key slot; glossy 3D orange S Home logo (bright + glow) + app icons zoomed to 83% width. */
-/* previous: shinsung-pwa-v17 */
+var CACHE_NAME = "shinsung-pwa-v19"; /* v19 (#13506): login-gate layout polish — the looping intro video stays dead-center in the full viewport on portrait iPhone (object-fit: contain, centered) and PC (object-fit: cover), and after 5.0 s the frosted-glass Company Login card pops up in the DEAD CENTER of the screen (scale .94 → 1 + fade, backdrop blur 18px, max-height 100dvh - 40px scroll) floating directly over the still-looping video; 🔊 sound toggle stays top-right under the safe area. */
+/* previous: shinsung-pwa-v18 (#13181 / #13223 / #13226 / #13208 / #13213 / #13252 / #13385 / #13397): 30 s HD login-gate video + inline poster fallback + 5 s Company Login card (appLogin, salted SHA-256) → Home; Master-PIN-only Data Center; ZERO editing outside Data Center; SHIN-AI multilingual chat box; glossy 3D orange S logo + 83% icons. */
 var PRECACHE = [
   "./",
   "index.html",
